@@ -9,8 +9,10 @@ import {
   detectSpotifyXpuiDir,
   loadOrCreateConfig,
   savePort,
+  saveTtsConfig,
 } from './server/config.mjs';
 import { loadSearchGraphQLHashes } from './server/hash-loader.mjs';
+import { maskTtsConfigForDisplay, resolveTtsConfig } from './server/tts-client.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const EXT_NAME = 'spicetify-mcp.js';
@@ -93,6 +95,10 @@ async function doctor() {
   console.log(`Bridge endpoint  : ws://${config.host}:${config.port}`);
   console.log(`Spotify XPUI dir : ${xpuiDir || 'NOT FOUND'}`);
   console.log(`Search GQL hashes: ${Object.keys(hashes).length} (${Object.keys(hashes).join(', ') || 'none'})`);
+  const ttsCfg = maskTtsConfigForDisplay(resolveTtsConfig({}, config.tts));
+  console.log(
+    `TTS Endpoint     : ${ttsCfg.configured ? `${ttsCfg.endpoint} (model=${ttsCfg.model}, voice=${ttsCfg.voice}, format=${ttsCfg.format}${ttsCfg.hasApiKey ? ', apiKey=***' : ''})` : 'NOT CONFIGURED (optional — run `node cli.mjs set-tts --url ...` or use audioPath / speechSynthesis)'}`
+  );
   console.log(`Extension file   : ${fs.existsSync(extPath) ? `INSTALLED (${extPath})` : `MISSING (${extPath})`}`);
 
   const bridge = new SpicetifyBridge({
@@ -154,6 +160,42 @@ if (cmd === 'install') {
   const updated = savePort(portArg);
   console.log(`[spicetify-mcp] Updated bridge port to ${updated.port} in ${updated.configFile}`);
   console.log('[spicetify-mcp] Restart your MCP client (and run `node cli.mjs install` if updating the default extension port).');
+} else if (cmd === 'set-tts') {
+  const rawArgs = args.slice(1);
+  if (rawArgs.includes('--clear')) {
+    const updated = saveTtsConfig({ clear: true });
+    console.log(`[spicetify-mcp] Cleared saved TTS configuration in ${updated.configFile}`);
+  } else {
+    const patch = {};
+    const flagMap = {
+      '--url': 'baseUrl',
+      '--key': 'apiKey',
+      '--model': 'model',
+      '--voice': 'voice',
+      '--format': 'format',
+      '--speed': 'speed',
+      '--instructions': 'instructions',
+      '--timeout': 'timeoutMs',
+    };
+    for (let i = 0; i < rawArgs.length; i++) {
+      const k = flagMap[rawArgs[i]];
+      if (k && i + 1 < rawArgs.length) {
+        patch[k] = rawArgs[++i];
+      }
+    }
+    if (Object.keys(patch).length === 0) {
+      const current = maskTtsConfigForDisplay(resolveTtsConfig());
+      console.log('[spicetify-mcp] Current TTS configuration:\n' + JSON.stringify(current, null, 2));
+      console.log(
+        '\nUsage: node cli.mjs set-tts --url <http://127.0.0.1:8880> [--model <name>] [--voice <name>] [--key <api_key>] [--format mp3|wav] [--speed 1.0]\n' +
+          '       node cli.mjs set-tts --clear'
+      );
+    } else {
+      const updated = saveTtsConfig(patch);
+      const display = maskTtsConfigForDisplay(resolveTtsConfig({}, updated.tts));
+      console.log(`[spicetify-mcp] Updated TTS config in ${updated.configFile}:\n` + JSON.stringify(display, null, 2));
+    }
+  }
 } else {
   console.log(`Usage: node cli.mjs <command>
 
@@ -161,7 +203,8 @@ Commands:
   install [--no-apply]    Install spicetify-mcp.js into Spicetify and apply
   uninstall [--no-apply]  Remove spicetify-mcp.js from Spicetify and apply
   set-port <1024-65535>   Update local bridge port in ~/.spicetify-mcp/config.json
-  doctor                  Check local setup, GraphQL hashes, and live Spotify connection
+  set-tts [options]       Configure pluggable OpenAI-compatible TTS endpoint (--url/--model/--voice/--key/--format/--clear)
+  doctor                  Check local setup, GraphQL hashes, TTS endpoint, and live Spotify connection
   config                  Print MCP client JSON config snippet
 `);
 }

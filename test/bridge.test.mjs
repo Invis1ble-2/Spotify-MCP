@@ -1,4 +1,8 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
 import test from 'node:test';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
@@ -150,7 +154,7 @@ test('Bridge strict mode (requireWsToken) rejects Spotify origin without token',
   }
 });
 
-test('MCP Server exposes all 28 tools + 1 resource and handles calls cleanly', async () => {
+test('MCP Server exposes all 29 tools + 1 resource and handles calls cleanly', async () => {
   const token = 'mcp-test-token-1234567890';
   const bridge = new SpicetifyBridge({ port: 0, token, graphqlHashes: {} });
   const status = await bridge.start();
@@ -189,6 +193,7 @@ test('MCP Server exposes all 28 tools + 1 resource and handles calls cleanly', a
       'create_playlist',
       'dj_audio_console',
       'dj_live_switch',
+      'dj_voiceover',
       'edit_playlist',
       'get_music_info',
       'get_now_playing',
@@ -257,6 +262,84 @@ test('MCP Server exposes all 28 tools + 1 resource and handles calls cleanly', a
     assert.equal(previewParsed.params.loopingStyleId, 5);
     assert.ok(previewParsed.params.curveOverrides?.eqOutCurveOverrides?.low?.curves?.length >= 2);
     assert.ok(previewParsed.params.curveOverrides?.eqInCurveOverrides?.low?.curves?.length >= 2);
+
+    // Validate dj_voiceover status, duck, inline base64 speak, and TTS-backed dj_live_switch
+    const voStatusRes = await client.callTool({
+      name: 'dj_voiceover',
+      arguments: { action: 'status' },
+    });
+    assert.equal(voStatusRes.isError, undefined);
+    const voStatusParsed = JSON.parse(voStatusRes.content[0].text);
+    assert.equal(voStatusParsed.method, 'dj_voiceover');
+    assert.ok(voStatusParsed.ttsConfig && typeof voStatusParsed.ttsConfig.configured === 'boolean');
+
+    const fakeMp3 = Buffer.from('ID3mock-tts-mp3-payload');
+    const ttsSrv = http.createServer((req, res) => {
+      res.writeHead(200, { 'content-type': 'audio/mpeg' });
+      res.end(fakeMp3);
+    });
+    await new Promise((resolve) => ttsSrv.listen(0, '127.0.0.1', resolve));
+    const ttsPort = ttsSrv.address().port;
+
+    const tmpVoOut = path.join(os.tmpdir(), `spicetify-mcp-bridge-synth-${Date.now()}.mp3`);
+    try {
+      const voSynthRes = await client.callTool({
+        name: 'dj_voiceover',
+        arguments: {
+          action: 'synthesize',
+          text: 'Preview clip before playback.',
+          savePath: tmpVoOut,
+          ttsBaseUrl: `http://127.0.0.1:${ttsPort}`,
+          ttsVoice: 'dj-host',
+        },
+      });
+      assert.equal(voSynthRes.isError, undefined);
+      const voSynthParsed = JSON.parse(voSynthRes.content[0].text);
+      assert.equal(voSynthParsed.action, 'synthesize');
+      assert.equal(voSynthParsed.audioPath, tmpVoOut);
+      assert.equal(voSynthParsed.bytes, fakeMp3.length);
+
+      const voSpeakRes = await client.callTool({
+        name: 'dj_voiceover',
+        arguments: {
+          action: 'schedule',
+          text: 'Interlude commentary test.',
+          triggerAtProgressMs: 92000,
+          windowMs: 14000,
+          ttsBaseUrl: `http://127.0.0.1:${ttsPort}`,
+          ttsVoice: 'dj-host',
+        },
+      });
+      assert.equal(voSpeakRes.isError, undefined);
+      const voSpeakParsed = JSON.parse(voSpeakRes.content[0].text);
+      assert.equal(voSpeakParsed.method, 'dj_voiceover');
+      assert.equal(voSpeakParsed.params.action, 'schedule');
+      assert.equal(voSpeakParsed.params.triggerAtProgressMs, 92000);
+      assert.equal(voSpeakParsed.params.audioBase64, fakeMp3.toString('base64'));
+      assert.equal(voSpeakParsed.tts.source, 'tts_http');
+
+      const swVoRes = await client.callTool({
+        name: 'dj_live_switch',
+        arguments: {
+          targetUri: 'spotify:track:next123',
+          startAtMs: 12000,
+          voiceover: {
+            text: 'Next up, smooth French Touch.',
+            timing: 'during_switch',
+            ttsBaseUrl: `http://127.0.0.1:${ttsPort}`,
+          },
+        },
+      });
+      assert.equal(swVoRes.isError, undefined);
+      const swVoParsed = JSON.parse(swVoRes.content[0].text);
+      assert.equal(swVoParsed.method, 'dj_live_switch');
+      assert.equal(swVoParsed.params.voiceover.audioBase64, fakeMp3.toString('base64'));
+      assert.equal(swVoParsed.params.voiceover.timing, 'during_switch');
+      assert.equal(swVoParsed.tts.source, 'tts_http');
+    } finally {
+      await fs.unlink(tmpVoOut).catch(() => {});
+      await new Promise((resolve) => ttsSrv.close(resolve));
+    }
 
     // Read resource
     const resRead = await client.readResource({ uri: 'spotify://now-playing' });

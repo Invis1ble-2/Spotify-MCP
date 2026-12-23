@@ -64,7 +64,7 @@ command = "node"
 args = ["/absolute/path/to/Spicetify-MCP/server/index.mjs"]
 ```
 
-## Available Tools (28) + Resource (1)
+## Available Tools (29) + Resource (1)
 
 - **Read (5)**: `get_now_playing`, `get_queue`, `list_playlists_tree` (preserves folders), `get_playlist_tracks` (supports `"liked"`), `search` (`track` / `artist` / `album` / `playlist` / `all`), Resource `spotify://now-playing`
 - **Playback & UI Control (4)**: `playback_control` (`play`, `pause`, `toggle_play`, `next`, `previous`, `seek`, `set_volume`, `set_mute`, `set_shuffle`, `set_repeat`, `toggle_like`, `set_sleep_timer`, `set_speed`), `play_uri`, `add_to_queue`, `navigate_to`
@@ -80,13 +80,14 @@ args = ["/absolute/path/to/Spicetify-MCP/server/index.mjs"]
   - `prompted_playlist` — Spotify's native AI `PromptedPlaylistsAPI` (`suggestions`, `create`, `edit`, `refresh`).
 - **Multi-Device, Audio Hardware & Jam (1)**:
   - `manage_devices_and_jam` — Spotify Connect (`list_devices`, `transfer_playback`, `pull_to_local`), Windows/local audio outputs & WASAPI Exclusive Mode (`list_audio_outputs`, `set_audio_output`, `set_exclusive_mode`), and Spotify Jam (`jam_status`, `jam_create`, `jam_invite_link`, `jam_leave`, `jam_end`).
-- **AI DJ Engine (8)**:
+- **AI DJ Engine (9)**:
   - `get_track_dj_brief` — Compact (<2 KB) DJ brief: BPM, Camelot key, compatible keys, 3-band waveform energy per section, acoustic vocal activity (`218`), crowd-mined golden transition points (`247`), golden cue points, and bar-aligned synced lyrics.
   - `analyze_dj_transition` — Deep dual-track transition planner: Camelot & BPM/half-double-time compatibility, Spotify native beatmatch candidates, local DSP Top-N same-instrument/same-chord anchors (`pitches` + `timbre`), same-groove/drum-break switches, vocal-free mix zones, shared-word Wordplay hooks, and synced lyrics.
   - `render_dj_waveform` — Zero-dependency PNG renderer for Spotify's 50Hz 3-band RGB waveform (blue=lows/kick, orange=mids/vocals, white=highs), beat/downbeat grids, green synced-lyric / teal acoustic vocal (`218`) strips, overlaid Cyan Volume / Gold EQ-Low / Pink Filter curves, and Drum-Hole / Vocal-Clash / `<500ms` pre-roll diagnostics returned natively as MCP `image/png`.
   - `preview_dj_transition` — Live dual-deck audition through Spotify's native C++ mixing engine (`play` / `stop` / `status`), supporting local beatgrid-accurate duration & `speedB`, custom beat-snapped cue points, 22 presets, real `HalvingEnd` loops, **CDJ `jogwheelStyle` (`Spinback1Beat/2Beat/4Beat`, `VinylStop1BeatEarly/Mid/End`, `VinylStop4Beat`)**, zero-hole curve templates, and point-by-point `customCurves` overrides.
   - `set_playlist_mix` — Enable/disable Mixed Playlist mode (`enable` / `disable`) and write, inspect, or jump-play custom per-pair DJ transitions (`set_transition` / `get_transition` / `play_transition`) with full `jogwheelStyle`, `curveTemplate`, and `customCurves` support.
-  - `dj_live_switch` — Immediate cue-point drop & switch right now via high-FPS volume curve (`scurve`/`linear`/`exp`) + optional real-time 6-band EQ sweep (`bass_cut` / `low_pass` / `high_pass`), or native `crossfade` mode.
+  - `dj_live_switch` — Immediate cue-point drop & switch right now via high-FPS volume curve (`scurve`/`linear`/`exp`) + optional real-time 6-band EQ sweep (`bass_cut` / `low_pass` / `high_pass`), native `crossfade` mode, or synchronized **AI DJ voiceover handoff** (`before_switch` / `during_switch` / `after_switch`).
+  - `dj_voiceover` — Pluggable AI DJ voiceover engine with **smooth 50Hz S-curve music ducking** (probing `PlaybackService.duck` when available and automatically falling back on Desktop builds where it is stubbed to `NOT_AVAILABLE`), optional **SingAlong vocal-stem attenuation** & mid-EQ vocal pocket, raw native Web Audio playback (with optional `warm` / `broadcast` FX), an automatic runaway-loop duration gate, an in-Spotify 1-click **Stop** pill, and a millisecond **interlude / upcoming-track scheduler** (`synthesize` / `speak` / `schedule` / `stop` / `cancel` / `status` / `duck`). Bring Your Own TTS via any OpenAI-compatible `POST /v1/audio/speech` endpoint (OpenAI, ElevenLabs, MiniMax, Fish Audio, local Qwen3-TTS / Pocket TTS, etc.), pre-rendered `audioPath`/`audioBase64`, or zero-config browser `speechSynthesis`.
   - `dj_audio_console` — Read/write global Crossfade (`0–12000ms`), Automix, Gapless, **SingAlong real-time vocal stem attenuation** (`singAlongEnabled`, `vocalVolume`), **Private Session** (`privateSession`), audio quality / normalization / autoplay, live codec/bitrate/loudness telemetry, and real-time 6-band Equalizer (`60Hz–15kHz`) with timed smooth EQ sweeps.
   - `batch_analyze_playlist_dj` — Fast BPM, Camelot key, mixability, and adjacent flow-score scan across an entire playlist (or `"liked"`).
 
@@ -104,7 +105,8 @@ Copy `skills/spotify-dj` into your agent's global skills folder to activate it a
 node cli.mjs install [--no-apply]   # Install extension & apply Spicetify
 node cli.mjs uninstall [--no-apply] # Remove extension & apply Spicetify
 node cli.mjs set-port <1024-65535>  # Change local bridge port
-node cli.mjs doctor                 # Diagnose setup & live Spotify connection
+node cli.mjs set-tts --url <url> --voice <v> --model <m> [--key <k>]  # Configure pluggable OpenAI-compatible TTS endpoint
+node cli.mjs doctor                 # Diagnose setup, TTS config & live Spotify connection
 node cli.mjs config                 # Print MCP client JSON snippet
 ```
 

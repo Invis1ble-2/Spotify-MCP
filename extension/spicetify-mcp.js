@@ -1131,119 +1131,170 @@
       curve = 'scurve',
       eqSweep = 'none',
       crossfadeMs = 5000,
+      voiceover = null,
     } = {}) {
       if (!targetUri) throw new Error('targetUri is required');
       const gen = ++liveSwitchGeneration;
 
-      if (mode === 'crossfade') {
-        const playback = Spicetify.Platform?.SettingsAPI?.playback;
-        if (playback?.audioCrossfade && playback?.audioCrossfadeMs) {
-          const clampedMs = Math.max(1000, Math.min(12000, Math.round(crossfadeMs)));
-          await playback.audioCrossfade.setValue(true);
-          await playback.audioCrossfadeMs.setValue(clampedMs);
-        }
-        await Spicetify.addToQueue([{ uri: targetUri }]);
-        await sleep(120);
-        Spicetify.Player.next();
-        await sleep(300);
-        if (startAtMs > 0) {
-          Spicetify.Player.seek(startAtMs);
-        }
-        return {
-          ok: true,
-          mode: 'crossfade',
-          targetUri,
-          crossfadeMs,
-          startAtMs,
-          nowPlaying: await handlers.get_now_playing(),
-        };
-      }
+      const hasVoiceover = Boolean(
+        voiceover &&
+          (voiceover.audioBase64 || (voiceover.useSpeechSynthesis && voiceover.text))
+      );
+      const voTiming = voiceover?.timing || 'during_switch';
+      let voInfo = null;
 
-      // Default: smooth_fade (high-FPS volume curve + optional real-time EQ sweep + exact cue jump)
-      const startVol = Number(Spicetify.Player.getVolume?.() ?? Spicetify.Platform?.PlaybackAPI?._volume ?? 0.8);
-      const safeVol = Number.isFinite(startVol) && startVol > 0.05 ? startVol : 0.8;
-      const eqApi = eqSweep !== 'none' ? Spicetify.Platform?.EqualizerAPI : null;
-      const prevEq = eqApi ? await captureEqSnapshot(eqApi) : null;
-
-      try {
-        if (eqApi && prevEq && !prevEq.enabled) {
-          eqApi.setEnabledState?.(true);
-        }
-
-        // Phase 1: Fade out current track (+ optional EQ sweep)
-        if (fadeOutMs > 0 && Spicetify.Player.isPlaying?.()) {
-          await runAudioRamp({
-            durationMs: Math.min(10000, fadeOutMs),
-            curve,
-            isCancelled: () => gen !== liveSwitchGeneration,
-            onStep: (t) => {
-              Spicetify.Player.setVolume(Math.max(0.01, safeVol * (1 - t)));
-              if (eqApi && prevEq) applyEqSweepStep(eqApi, prevEq, eqSweep, t);
-            },
-          });
-        }
-
-        if (gen !== liveSwitchGeneration) {
-          return { ok: false, cancelled: true, targetUri };
-        }
-
-        // Phase 2: Switch track & cue to startAtMs
-        if (contextUri && Spicetify.Platform?.PlayerAPI?.play) {
-          await Spicetify.Platform.PlayerAPI.play(
-            { uri: contextUri },
-            {},
-            { skipTo: { uri: targetUri }, ...(startAtMs > 0 ? { seekTo: startAtMs } : {}) }
-          );
-        } else {
-          await Spicetify.Player.playUri(targetUri, {}, {});
-          // Wait briefly for track load before seeking to exact cue point
-          for (let i = 0; i < 15; i++) {
-            const curUri = Spicetify.Platform?.PlayerAPI?.getState?.()?.item?.uri;
-            if (curUri === targetUri) break;
-            await sleep(80);
+      const performSwitch = async ({ keepDucked = false } = {}) => {
+        if (mode === 'crossfade') {
+          const playback = Spicetify.Platform?.SettingsAPI?.playback;
+          if (playback?.audioCrossfade && playback?.audioCrossfadeMs) {
+            const clampedMs = Math.max(1000, Math.min(12000, Math.round(crossfadeMs)));
+            await playback.audioCrossfade.setValue(true);
+            await playback.audioCrossfadeMs.setValue(clampedMs);
           }
+          await Spicetify.addToQueue([{ uri: targetUri }]);
+          await sleep(120);
+          Spicetify.Player.next();
+          await sleep(300);
           if (startAtMs > 0) {
             Spicetify.Player.seek(startAtMs);
           }
+          return { cancelled: false };
         }
 
-        // Phase 3: Smooth fade in + restore EQ
-        if (fadeInMs > 0) {
-          await runAudioRamp({
-            durationMs: Math.min(10000, fadeInMs),
-            curve,
-            isCancelled: () => gen !== liveSwitchGeneration,
-            onStep: (t) => {
-              Spicetify.Player.setVolume(Math.max(0.01, safeVol * t));
-              if (eqApi && prevEq) applyEqSweepStep(eqApi, prevEq, eqSweep, 1 - t);
-            },
-          });
-        }
+        // Default: smooth_fade (high-FPS volume curve + optional real-time EQ sweep + exact cue jump)
+        const rawStartVol = Number(Spicetify.Player.getVolume?.() ?? Spicetify.Platform?.PlaybackAPI?._volume ?? 0.8);
+        const startVol =
+          activeDuckState?.mode === 'js_volume_fallback' && Number.isFinite(activeDuckState.originalVolume)
+            ? activeDuckState.originalVolume
+            : rawStartVol;
+        const safeVol = Number.isFinite(startVol) && startVol > 0.05 ? startVol : 0.8;
+        const fadeStartVol = Number.isFinite(rawStartVol) && rawStartVol > 0.02 ? rawStartVol : safeVol;
+        const fadeEndVol =
+          keepDucked && activeDuckState?.mode === 'js_volume_fallback'
+            ? activeDuckState.targetVolume
+            : safeVol;
+        const eqApi = eqSweep !== 'none' ? Spicetify.Platform?.EqualizerAPI : null;
+        const prevEq = eqApi ? await captureEqSnapshot(eqApi) : null;
 
-        return {
-          ok: true,
-          mode: 'smooth_fade',
-          targetUri,
-          startAtMs,
-          fadeOutMs,
-          fadeInMs,
-          curve,
-          eqSweep,
-          nowPlaying: await handlers.get_now_playing(),
-        };
-      } finally {
-        // Always restore user's original volume & EQ even on error/cancellation
-        if (gen === liveSwitchGeneration) {
-          try {
-            Spicetify.Player.setVolume(safeVol);
-          } catch {
-            // ignore
+        try {
+          if (eqApi && prevEq && !prevEq.enabled) {
+            eqApi.setEnabledState?.(true);
           }
-          if (eqApi && prevEq) {
-            restoreEqSnapshot(eqApi, prevEq);
+
+          // Phase 1: Fade out current track (+ optional EQ sweep)
+          if (fadeOutMs > 0 && Spicetify.Player.isPlaying?.()) {
+            // Cancel any in-flight voiceover duck ramp before driving volume directly
+            duckRampGen++;
+            await runAudioRamp({
+              durationMs: Math.min(10000, fadeOutMs),
+              curve,
+              isCancelled: () => gen !== liveSwitchGeneration,
+              onStep: (t) => {
+                Spicetify.Player.setVolume(Math.max(0.01, fadeStartVol * (1 - t)));
+                if (eqApi && prevEq) applyEqSweepStep(eqApi, prevEq, eqSweep, t);
+              },
+            });
           }
+
+          if (gen !== liveSwitchGeneration) {
+            return { cancelled: true };
+          }
+
+          // Phase 2: Switch track & cue to startAtMs
+          if (contextUri && Spicetify.Platform?.PlayerAPI?.play) {
+            await Spicetify.Platform.PlayerAPI.play(
+              { uri: contextUri },
+              {},
+              { skipTo: { uri: targetUri }, ...(startAtMs > 0 ? { seekTo: startAtMs } : {}) }
+            );
+          } else {
+            await Spicetify.Player.playUri(targetUri, {}, {});
+            // Wait briefly for track load before seeking to exact cue point
+            for (let i = 0; i < 15; i++) {
+              const curUri = Spicetify.Platform?.PlayerAPI?.getState?.()?.item?.uri;
+              if (curUri === targetUri) break;
+              await sleep(80);
+            }
+            if (startAtMs > 0) {
+              Spicetify.Player.seek(startAtMs);
+            }
+          }
+
+          // Phase 3: Smooth fade in + restore EQ
+          // When keepDucked is true under JS ducking, fade in up to the ducked target volume;
+          // the active voiceover's onended handler will restore safeVol cleanly when speech ends.
+          if (fadeInMs > 0) {
+            await runAudioRamp({
+              durationMs: Math.min(10000, fadeInMs),
+              curve,
+              isCancelled: () => gen !== liveSwitchGeneration,
+              onStep: (t) => {
+                Spicetify.Player.setVolume(Math.max(0.01, fadeEndVol * t));
+                if (eqApi && prevEq) applyEqSweepStep(eqApi, prevEq, eqSweep, 1 - t);
+              },
+            });
+          }
+
+          return { cancelled: false, keepDucked };
+        } finally {
+          if (gen === liveSwitchGeneration) {
+            try {
+              Spicetify.Player.setVolume(
+                keepDucked && activeDuckState?.mode === 'js_volume_fallback'
+                  ? activeDuckState.targetVolume
+                  : safeVol
+              );
+            } catch {
+              // ignore
+            }
+            if (eqApi && prevEq) {
+              restoreEqSnapshot(eqApi, prevEq);
+            }
+          }
+        }
+      };
+
+      if (hasVoiceover && voTiming === 'before_switch') {
+        voInfo = await playVoiceoverNow({ ...voiceover, awaitCompletion: true });
+        if (gen !== liveSwitchGeneration) {
+          return { ok: false, cancelled: true, targetUri, voiceover: voInfo };
+        }
+        const sw = await performSwitch();
+        if (sw.cancelled) return { ok: false, cancelled: true, targetUri, voiceover: voInfo };
+      } else if (hasVoiceover && voTiming === 'during_switch') {
+        const started = await playVoiceoverNow({ ...voiceover, awaitCompletion: false });
+        voInfo = started;
+        const leadMs = Math.max(
+          300,
+          Math.min(
+            voiceover.switchDelayMs ?? 1800,
+            started.durationMs ? Math.round(started.durationMs * 0.45) : 1800
+          )
+        );
+        await sleep(leadMs);
+        if (gen !== liveSwitchGeneration) {
+          return { ok: false, cancelled: true, targetUri, voiceover: voInfo };
+        }
+        const sw = await performSwitch({ keepDucked: true });
+        if (sw.cancelled) return { ok: false, cancelled: true, targetUri, voiceover: voInfo };
+      } else {
+        const sw = await performSwitch();
+        if (sw.cancelled) return { ok: false, cancelled: true, targetUri };
+        if (hasVoiceover && voTiming === 'after_switch') {
+          voInfo = await playVoiceoverNow({ ...voiceover, awaitCompletion: false });
         }
       }
+
+      return {
+        ok: true,
+        mode,
+        targetUri,
+        ...(mode === 'crossfade'
+          ? { crossfadeMs, startAtMs }
+          : { startAtMs, fadeOutMs, fadeInMs, curve, eqSweep }),
+        ...(voInfo ? { voiceover: { ...voInfo, timing: voTiming } } : {}),
+        nowPlaying: await handlers.get_now_playing(),
+      };
     },
 
     async dj_audio_console(params = {}) {
@@ -2323,7 +2374,922 @@
 
       throw new Error(`Unsupported manage_devices_and_jam action: ${action}`);
     },
+
+    // =========================================================
+    // 8. AI DJ Voiceover, Native C++ Ducking & Interlude Scheduler (v0.4)
+    // =========================================================
+
+    async dj_voiceover(params = {}) {
+      const { action = 'status' } = params;
+
+      if (action === 'status') {
+        return getVoiceoverStatus();
+      }
+
+      if (action === 'duck') {
+        const duckAction = params.duckAction || 'start';
+        const vol = clampNum(params.duckVolume ?? 0.5, 0, 1);
+        const fadeMs = clampNum(
+          params.fadeMs ?? (duckAction === 'stop' ? params.duckFadeOutMs ?? 1400 : params.duckFadeInMs ?? 900),
+          0,
+          5000
+        );
+        if (duckAction === 'stop') {
+          const res = await stopSpotifyDucking(fadeMs);
+          return { ok: true, action: 'duck', duckAction: 'stop', fadeMs, ...res };
+        }
+        const res = await startSpotifyDucking(vol, fadeMs);
+        return { ok: true, action: 'duck', duckAction: 'start', duckVolume: vol, fadeMs, ...res };
+      }
+
+      if (action === 'stop') {
+        const stopped = await stopActiveVoiceover({
+          cancelScheduled: Boolean(params.cancelScheduled),
+          fadeOutDuckMs: params.duckFadeOutMs ?? 1400,
+        });
+        return { ok: true, action: 'stop', ...stopped };
+      }
+
+      if (action === 'cancel') {
+        const cancelledIds = cancelScheduledVoiceovers(params.jobId || null);
+        return {
+          ok: true,
+          action: 'cancel',
+          cancelledCount: cancelledIds.length,
+          cancelledIds,
+          remainingScheduled: scheduledVoiceovers.size,
+        };
+      }
+
+      if (action === 'speak') {
+        return await playVoiceoverNow(params);
+      }
+
+      if (action === 'schedule') {
+        return await scheduleVoiceover(params);
+      }
+
+      throw new Error(`Unsupported dj_voiceover action: ${action}`);
+    },
   };
+
+  // =========================================================
+  // AI DJ Voiceover Engine (Native C++ Ducking + Web Audio Radio FX + Interlude Scheduler)
+  // =========================================================
+
+  let voiceoverAudioCtx = null;
+  let voiceoverGeneration = 0;
+  let activeVoiceover = null;
+  let activeDuckState = null;
+  let duckRampGen = 0;
+  let lastNativeDuckStatus = null;
+  let voiceoverJobSeq = 1;
+  const scheduledVoiceovers = new Map();
+  let voiceoverSchedulerTimer = null;
+  const MAX_SCHEDULED_VOICEOVERS = 20;
+
+  function clampNum(val, min, max) {
+    const n = Number(val);
+    if (!Number.isFinite(n)) return min;
+    return Math.max(min, Math.min(max, n));
+  }
+
+  function getVoiceoverAudioContext() {
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtx) {
+      throw new Error('Web Audio API (AudioContext) is not available in this Spotify client.');
+    }
+    if (!voiceoverAudioCtx || voiceoverAudioCtx.state === 'closed') {
+      voiceoverAudioCtx = new AudioCtx();
+    }
+    return voiceoverAudioCtx;
+  }
+
+  function base64ToArrayBuffer(b64) {
+    const cleaned = String(b64).includes(',') && String(b64).trim().startsWith('data:')
+      ? String(b64).split(',', 2)[1]
+      : String(b64).trim();
+    const bin = atob(cleaned);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) {
+      bytes[i] = bin.charCodeAt(i);
+    }
+    return bytes.buffer;
+  }
+
+  async function inspectVoiceoverEnvironment() {
+    const playbackApi = resolvePlatformService('PlaybackAPI');
+    const exclusiveApi = resolvePlatformService('ExclusiveModeAPI');
+    const connectDevices = resolvePlatformService('ConnectDevicesAPI');
+    const nativeDuckMethodPresent = typeof playbackApi?._playbackService?.duck === 'function';
+    const nativeDuckSupported = nativeDuckMethodPresent && lastNativeDuckStatus === 0;
+
+    let activeDev = null;
+    try {
+      const cdActive = connectDevices?.getActiveDevice?.();
+      if (cdActive) {
+        activeDev = {
+          id: cdActive.id || null,
+          name: cdActive.name || null,
+          isActive: Boolean(cdActive.isActive ?? true),
+          isLocal: Boolean(cdActive.isLocal ?? cdActive.isSelf),
+        };
+      } else {
+        const list = (await connectDevices?.getDevices?.()) || connectDevices?.state?.devices || [];
+        const found = list.find((d) => d.isActive);
+        if (found) {
+          activeDev = {
+            id: found.id || null,
+            name: found.name || null,
+            isActive: true,
+            isLocal: Boolean(found.isLocal ?? found.isSelf),
+          };
+        }
+      }
+    } catch {
+      // fallback below
+    }
+    if (!activeDev) activeDev = getActiveDevice();
+
+    // Note: PlaybackAPI._isLocal defaults to false when idle/paused with no active Connect session.
+    const isLocalDevice = activeDev
+      ? Boolean(activeDev.isLocal)
+      : playbackApi?._isPlaying
+        ? Boolean(playbackApi._isLocal)
+        : true;
+
+    let exclusiveModeEnabled = null;
+    try {
+      if (exclusiveApi?.getExclusiveModeEnabled) {
+        exclusiveModeEnabled = Boolean(await exclusiveApi.getExclusiveModeEnabled());
+      }
+    } catch {
+      exclusiveModeEnabled = null;
+    }
+
+    const warnings = [];
+    if (exclusiveModeEnabled === true) {
+      warnings.push(
+        'WASAPI Exclusive Mode is enabled on Spotify Desktop. Chromium Web Audio / voiceover audio cannot mix over an exclusive audio device; disable Exclusive Mode via manage_devices_and_jam(action="set_exclusive_mode", exclusiveMode=false) for voiceovers.'
+      );
+    }
+    if (activeDev && activeDev.isActive && isLocalDevice === false) {
+      warnings.push(
+        `Active playback is on a remote Spotify Connect device (${activeDev.name || 'remote'}). Voiceover audio plays locally from desktop speakers and will not stream to the remote device.`
+      );
+    }
+
+    return {
+      nativeDuckSupported,
+      nativeDuckMethodPresent,
+      nativeDuckStatus:
+        lastNativeDuckStatus === null
+          ? 'untested'
+          : lastNativeDuckStatus === 0
+            ? 'ok'
+            : 'not_available_desktop_stub',
+      duckingStrategy: nativeDuckSupported ? 'native_cpp' : 'smooth_scurve_volume',
+      isLocalDevice,
+      activeDeviceName: activeDev?.name || null,
+      exclusiveModeEnabled,
+      webAudioSupported: Boolean(window.AudioContext || window.webkitAudioContext),
+      speechSynthesisSupported: typeof window.speechSynthesis !== 'undefined',
+      warnings,
+    };
+  }
+
+  async function startSpotifyDucking(duckVolume = 0.5, fadeDurationMs = 900, { waitRatio = 1.0 } = {}) {
+    const vol = clampNum(duckVolume, 0, 1);
+    const fadeMs = Math.round(clampNum(fadeDurationMs, 0, 5000));
+    const playbackApi = resolvePlatformService('PlaybackAPI');
+    const svc = playbackApi?._playbackService;
+
+    // Probe native C++ PlaybackService.duck once; Spotify Desktop stubs it to Status.NOT_AVAILABLE (1).
+    let nativeStatus = lastNativeDuckStatus;
+    if (typeof svc?.duck === 'function' && lastNativeDuckStatus !== 1) {
+      try {
+        const res = await svc.duck({
+          action: 0, // DuckRequest.Action.START
+          volume: vol,
+          fadeDurationMs: fadeMs,
+        });
+        nativeStatus = res?.status ?? 1;
+        lastNativeDuckStatus = nativeStatus;
+        if (nativeStatus === 0) {
+          activeDuckState = { mode: 'native_cpp', targetVolume: vol, startedAt: Date.now() };
+          return { duckMode: 'native_cpp', status: 0 };
+        }
+      } catch {
+        lastNativeDuckStatus = 1;
+        nativeStatus = 1;
+      }
+    }
+
+    // Smooth 50Hz S-curve volume ramp (preserves original volume in activeDuckState)
+    const rampGen = ++duckRampGen;
+    const prevVol =
+      activeDuckState?.mode === 'js_volume_fallback'
+        ? activeDuckState.originalVolume
+        : Number(Spicetify.Player.getVolume?.() ?? playbackApi?._volume ?? 0.8);
+    const safePrev = Number.isFinite(prevVol) && prevVol > 0.02 ? prevVol : 0.8;
+    const targetVol = Math.max(0.01, safePrev * vol);
+    activeDuckState = {
+      mode: 'js_volume_fallback',
+      originalVolume: safePrev,
+      targetVolume: targetVol,
+      startedAt: Date.now(),
+    };
+    const startCur = Number(Spicetify.Player.getVolume?.() ?? safePrev);
+    const totalMs = Math.max(80, fadeMs);
+    const rampPromise = runAudioRamp({
+      durationMs: totalMs,
+      curve: 'scurve',
+      stepMs: 20,
+      isCancelled: () => !activeDuckState || duckRampGen !== rampGen,
+      onStep: (t) => {
+        Spicetify.Player.setVolume(startCur + (targetVol - startCur) * t);
+      },
+    });
+    const ratio = clampNum(waitRatio, 0, 1);
+    if (ratio >= 1) {
+      await rampPromise;
+    } else if (ratio > 0) {
+      await Promise.race([rampPromise, sleep(Math.round(totalMs * ratio))]);
+    }
+    return {
+      duckMode: 'js_volume_fallback',
+      ...(nativeStatus !== null ? { nativeDuckStatus: nativeStatus } : {}),
+      originalVolume: Number(safePrev.toFixed(3)),
+      targetVolume: Number(targetVol.toFixed(3)),
+    };
+  }
+
+  async function stopSpotifyDucking(fadeDurationMs = 1400) {
+    const fadeMs = Math.round(clampNum(fadeDurationMs, 0, 5000));
+    const state = activeDuckState;
+    activeDuckState = null;
+    const rampGen = ++duckRampGen;
+
+    const playbackApi = resolvePlatformService('PlaybackAPI');
+    const svc = playbackApi?._playbackService;
+
+    if (state?.mode === 'native_cpp' || (!state && typeof svc?.duck === 'function' && lastNativeDuckStatus !== 1)) {
+      if (typeof svc?.duck === 'function') {
+        try {
+          const res = await svc.duck({
+            action: 1, // DuckRequest.Action.STOP
+            volume: 1.0,
+            fadeDurationMs: fadeMs,
+          });
+          if ((res?.status ?? 1) === 0 || !state) {
+            return { duckMode: 'native_cpp', status: res?.status ?? 0 };
+          }
+        } catch {
+          // ignore
+        }
+      }
+    }
+
+    if (state?.mode === 'js_volume_fallback') {
+      const startCur = Number(Spicetify.Player.getVolume?.() ?? state.targetVolume ?? 0.4);
+      const restoreVol = state.originalVolume ?? 0.8;
+      await runAudioRamp({
+        durationMs: Math.max(80, fadeMs),
+        curve: 'scurve',
+        stepMs: 20,
+        isCancelled: () => Boolean(activeDuckState) || duckRampGen !== rampGen,
+        onStep: (t) => {
+          Spicetify.Player.setVolume(startCur + (restoreVol - startCur) * t);
+        },
+      });
+      if (!activeDuckState && duckRampGen === rampGen) {
+        try {
+          Spicetify.Player.setVolume(restoreVol);
+        } catch {
+          // ignore
+        }
+      }
+      return { duckMode: 'js_volume_fallback', restoredVolume: Number(restoreVol.toFixed(3)) };
+    }
+
+    return { duckMode: 'none' };
+  }
+
+  async function applyVocalPocketAssist({ duckSingAlong = false, singAlongVocalVolume = 0.15, duckMidEq = false }) {
+    const restore = { singAlong: null, eq: null };
+
+    if (duckSingAlong) {
+      const singAlongApi = resolvePlatformService('SingAlongAPI');
+      if (singAlongApi?.getCapabilities?.()?.isSupported && singAlongApi.setStatus) {
+        try {
+          const prevStatus = await singAlongApi.getStatus?.();
+          restore.singAlong = { api: singAlongApi, prevStatus };
+          await singAlongApi.setStatus('enabled');
+          if (singAlongApi.setVocalVolume) {
+            await singAlongApi.setVocalVolume(clampNum(singAlongVocalVolume, 0, 1));
+          }
+        } catch {
+          restore.singAlong = null;
+        }
+      }
+    }
+
+    if (duckMidEq) {
+      const eqApi = Spicetify.Platform?.EqualizerAPI || null;
+      if (eqApi) {
+        try {
+          const snap = await captureEqSnapshot(eqApi);
+          restore.eq = { api: eqApi, snap };
+          if (!snap.enabled) eqApi.setEnabledState?.(true);
+          const g1k = snap.gains[EQ_BAND_KEYS.hz1000] ?? 0;
+          const g2k4 = snap.gains[EQ_BAND_KEYS.hz2400] ?? 0;
+          eqApi.setFilterGain(EQ_BAND_KEYS.hz1000, Math.max(-12, Number((g1k - 3.5).toFixed(1))));
+          eqApi.setFilterGain(EQ_BAND_KEYS.hz2400, Math.max(-12, Number((g2k4 - 2.5).toFixed(1))));
+        } catch {
+          restore.eq = null;
+        }
+      }
+    }
+
+    return restore;
+  }
+
+  async function restoreVocalPocketAssist(restore) {
+    if (!restore) return;
+    if (restore.singAlong?.api) {
+      try {
+        const { api, prevStatus } = restore.singAlong;
+        if (api.setVocalVolume) await api.setVocalVolume(1.0);
+        if (prevStatus && prevStatus !== 'enabled' && api.setStatus) {
+          await api.setStatus(prevStatus);
+        } else if (!prevStatus && api.setStatus) {
+          await api.setStatus('disabled');
+        }
+      } catch {
+        // ignore
+      }
+    }
+    if (restore.eq?.api && restore.eq?.snap) {
+      restoreEqSnapshot(restore.eq.api, restore.eq.snap);
+    }
+  }
+
+  function buildVoiceoverChain(ctx, sourceNode, { radioFx = 'none', voiceVolume = 1.0 }) {
+    const outGain = ctx.createGain();
+    outGain.gain.value = clampNum(voiceVolume, 0.05, 2.0);
+    let tail = sourceNode;
+
+    if (radioFx === 'warm' || radioFx === 'broadcast') {
+      const hp = ctx.createBiquadFilter();
+      hp.type = 'highpass';
+      hp.frequency.value = 85;
+      hp.Q.value = 0.7;
+
+      const warmth = ctx.createBiquadFilter();
+      warmth.type = radioFx === 'broadcast' ? 'peaking' : 'lowshelf';
+      warmth.frequency.value = 170;
+      warmth.Q.value = 1.1;
+      warmth.gain.value = 2.5;
+
+      tail.connect(hp);
+      hp.connect(warmth);
+      tail = warmth;
+    }
+
+    if (radioFx === 'broadcast') {
+      const presence = ctx.createBiquadFilter();
+      presence.type = 'peaking';
+      presence.frequency.value = 3200;
+      presence.Q.value = 1.4;
+      presence.gain.value = 1.8;
+
+      const comp = ctx.createDynamicsCompressor();
+      comp.threshold.value = -20;
+      comp.knee.value = 12;
+      comp.ratio.value = 3.0;
+      comp.attack.value = 0.012;
+      comp.release.value = 0.14;
+
+      tail.connect(presence);
+      presence.connect(comp);
+      tail = comp;
+    }
+
+    tail.connect(outGain);
+    outGain.connect(ctx.destination);
+    return { outGain };
+  }
+
+  async function decodeVoiceoverBuffer(audioBase64) {
+    const ctx = getVoiceoverAudioContext();
+    if (ctx.state === 'suspended') {
+      await ctx.resume();
+    }
+    const rawBuf = base64ToArrayBuffer(audioBase64);
+    return await ctx.decodeAudioData(rawBuf.slice(0));
+  }
+
+  function estimateMaxReasonableDurationMs(text) {
+    if (!text || typeof text !== 'string') return null;
+    const cjk = (text.match(/[\u4e00-\u9fff]/g) || []).length;
+    const latinWords = (text.match(/[A-Za-z0-9]+/g) || []).length;
+    if (cjk === 0 && latinWords === 0) return null;
+    const expectedMs = Math.max(2500, cjk * 260 + latinWords * 500 + 2500);
+    return Math.max(15000, Math.round(expectedMs * 2.0 + 4000));
+  }
+
+  function assertVoiceoverDurationSane(durationMs, { text, maxDurationMs = 35000, skipSanityCheck = false } = {}) {
+    if (skipSanityCheck) return;
+    const hardCap = clampNum(maxDurationMs ?? 35000, 2000, 120000);
+    const textCap = estimateMaxReasonableDurationMs(text);
+    const effectiveCap = textCap ? Math.min(hardCap, textCap) : hardCap;
+    if (durationMs > effectiveCap) {
+      throw new Error(
+        `Voiceover audio duration (${(durationMs / 1000).toFixed(1)}s) exceeded sanity limit (${(effectiveCap / 1000).toFixed(1)}s) — likely a TTS repetition/hallucination loop. Playback aborted before touching Spotify; use dj_voiceover(action="synthesize") to audition & retry, or set maxDurationMs/skipSanityCheck=true.`
+      );
+    }
+  }
+
+  const VOICEOVER_PILL_ID = 'smcp-voiceover-pill';
+
+  function showVoiceoverStopPill(label = 'AI DJ Voiceover') {
+    try {
+      ensureModalStyles();
+      hideVoiceoverStopPill();
+      const pill = document.createElement('div');
+      pill.id = VOICEOVER_PILL_ID;
+      pill.className = 'smcp-vo-pill';
+      pill.setAttribute('role', 'status');
+
+      const dot = document.createElement('span');
+      dot.className = 'smcp-vo-dot';
+
+      const textEl = document.createElement('span');
+      textEl.className = 'smcp-vo-label';
+      textEl.textContent = String(label || 'AI DJ Voiceover').slice(0, 36);
+
+      const stopBtn = document.createElement('button');
+      stopBtn.type = 'button';
+      stopBtn.className = 'smcp-vo-stop';
+      stopBtn.textContent = 'Stop';
+      stopBtn.title = 'Stop AI DJ voiceover and restore music volume';
+      stopBtn.addEventListener('click', () => {
+        stopActiveVoiceover({ cancelScheduled: false, fadeOutDuckMs: 250 }).catch(() => {});
+      });
+
+      pill.appendChild(dot);
+      pill.appendChild(textEl);
+      pill.appendChild(stopBtn);
+      document.body.appendChild(pill);
+    } catch {
+      // ignore DOM errors
+    }
+  }
+
+  function hideVoiceoverStopPill() {
+    try {
+      const existing = document.getElementById(VOICEOVER_PILL_ID);
+      if (existing) existing.remove();
+    } catch {
+      // ignore
+    }
+  }
+
+  async function stopActiveVoiceover({ cancelScheduled = false, fadeOutDuckMs = 1400 } = {}) {
+    voiceoverGeneration++;
+    hideVoiceoverStopPill();
+    let hadActive = false;
+    if (activeVoiceover) {
+      hadActive = true;
+      const cur = activeVoiceover;
+      activeVoiceover = null;
+      try {
+        cur.abort?.();
+      } catch {
+        // ignore
+      }
+      await restoreVocalPocketAssist(cur.assistRestore);
+    }
+    if (activeDuckState) {
+      await stopSpotifyDucking(fadeOutDuckMs);
+    }
+    const cancelledIds = cancelScheduled ? cancelScheduledVoiceovers(null) : [];
+    return {
+      hadActive,
+      cancelledScheduledCount: cancelledIds.length,
+      cancelledIds,
+    };
+  }
+
+  async function playVoiceoverNow(params = {}, preDecodedBuffer = null) {
+    const {
+      audioBase64,
+      text,
+      useSpeechSynthesis = false,
+      speechVoice,
+      speechLang,
+      speechRate = 1.0,
+      speechPitch = 1.0,
+      duck = true,
+      duckVolume = 0.5,
+      duckFadeInMs = 900,
+      duckFadeOutMs = 1400,
+      duckSingAlong = false,
+      singAlongVocalVolume = 0.15,
+      duckMidEq = false,
+      radioFx = 'none',
+      voiceVolume = 1.0,
+      maxDurationMs = 35000,
+      skipSanityCheck = false,
+      awaitCompletion = false,
+      windowMs = null,
+      label = null,
+    } = params;
+
+    const env = await inspectVoiceoverEnvironment();
+
+    // Stop any previous active voiceover cleanly before starting a new one
+    if (activeVoiceover) {
+      await stopActiveVoiceover({ cancelScheduled: false, fadeOutDuckMs: 120 });
+    }
+    const gen = ++voiceoverGeneration;
+
+    // Mode A: Browser Web Speech API fallback (zero setup)
+    if (useSpeechSynthesis && !audioBase64) {
+      if (typeof window.speechSynthesis === 'undefined') {
+        throw new Error('window.speechSynthesis is not available in this Spotify client.');
+      }
+      if (!text || !String(text).trim()) {
+        throw new Error('text is required when useSpeechSynthesis=true.');
+      }
+
+      const utter = new SpeechSynthesisUtterance(String(text));
+      utter.rate = clampNum(speechRate, 0.5, 2.0);
+      utter.pitch = clampNum(speechPitch, 0.5, 2.0);
+      utter.volume = clampNum(voiceVolume, 0, 1);
+      if (speechLang) utter.lang = speechLang;
+      if (speechVoice) {
+        const voices = window.speechSynthesis.getVoices?.() || [];
+        const needle = String(speechVoice).toLowerCase();
+        const found = voices.find(
+          (v) => v.name.toLowerCase().includes(needle) || v.lang.toLowerCase() === needle
+        );
+        if (found) utter.voice = found;
+      }
+
+      let duckInfo = { duckMode: 'disabled' };
+      if (duck) duckInfo = await startSpotifyDucking(duckVolume, duckFadeInMs, { waitRatio: 0.65 });
+      const assistRestore = await applyVocalPocketAssist({ duckSingAlong, singAlongVocalVolume, duckMidEq });
+
+      const completionPromise = new Promise((resolve) => {
+        let settled = false;
+        const finish = async (reason) => {
+          if (settled) return;
+          settled = true;
+          if (activeVoiceover?.gen === gen) {
+            activeVoiceover = null;
+            hideVoiceoverStopPill();
+            await restoreVocalPocketAssist(assistRestore);
+            if (duck) await stopSpotifyDucking(duckFadeOutMs);
+          }
+          resolve({ finished: true, reason });
+        };
+
+        activeVoiceover = {
+          gen,
+          mode: 'speech_synthesis',
+          label: label || String(text).slice(0, 80),
+          startedAt: Date.now(),
+          durationMs: null,
+          assistRestore,
+          abort: () => {
+            try {
+              window.speechSynthesis.cancel();
+            } catch {
+              // ignore
+            }
+            finish('aborted');
+          },
+        };
+
+        utter.onend = () => finish('ended');
+        utter.onerror = (ev) => finish(`error:${ev?.error || 'unknown'}`);
+        showVoiceoverStopPill(activeVoiceover.label);
+        window.speechSynthesis.cancel();
+        window.speechSynthesis.speak(utter);
+      });
+
+      if (awaitCompletion) {
+        await completionPromise;
+      }
+
+      return {
+        ok: true,
+        action: 'speak',
+        mode: 'speech_synthesis',
+        completed: Boolean(awaitCompletion),
+        duck: duck ? { enabled: true, volume: duckVolume, ...duckInfo } : { enabled: false },
+        environment: env,
+        ...(env.warnings.length ? { warnings: env.warnings } : {}),
+      };
+    }
+
+    // Mode B: High-quality decoded Web Audio playback (TTS HTTP / local file / base64)
+    if (!preDecodedBuffer && !audioBase64) {
+      throw new Error('audioBase64 is required for Web Audio voiceover playback.');
+    }
+
+    const ctx = getVoiceoverAudioContext();
+    if (ctx.state === 'suspended') {
+      await ctx.resume();
+    }
+    const audioBuffer = preDecodedBuffer || (await decodeVoiceoverBuffer(audioBase64));
+    const durationMs = Math.round(audioBuffer.duration * 1000);
+    assertVoiceoverDurationSane(durationMs, { text, maxDurationMs, skipSanityCheck });
+
+    if (gen !== voiceoverGeneration) {
+      return { ok: false, cancelled: true, durationMs };
+    }
+
+    let duckInfo = { duckMode: 'disabled' };
+    if (duck) {
+      duckInfo = await startSpotifyDucking(duckVolume, duckFadeInMs, { waitRatio: 0.65 });
+    }
+    const assistRestore = await applyVocalPocketAssist({ duckSingAlong, singAlongVocalVolume, duckMidEq });
+
+    const source = ctx.createBufferSource();
+    source.buffer = audioBuffer;
+    const { outGain } = buildVoiceoverChain(ctx, source, { radioFx, voiceVolume });
+
+    const completionPromise = new Promise((resolve) => {
+      let settled = false;
+      const finish = async (reason) => {
+        if (settled) return;
+        settled = true;
+        if (activeVoiceover?.gen === gen) {
+          activeVoiceover = null;
+          hideVoiceoverStopPill();
+          await restoreVocalPocketAssist(assistRestore);
+          if (duck) await stopSpotifyDucking(duckFadeOutMs);
+        }
+        resolve({ finished: true, reason });
+      };
+
+      activeVoiceover = {
+        gen,
+        mode: 'web_audio',
+        label: label || (text ? String(text).slice(0, 80) : 'voiceover'),
+        startedAt: Date.now(),
+        durationMs,
+        radioFx,
+        assistRestore,
+        abort: () => {
+          try {
+            const now = ctx.currentTime;
+            outGain.gain.cancelScheduledValues(now);
+            outGain.gain.setValueAtTime(outGain.gain.value, now);
+            outGain.gain.linearRampToValueAtTime(0.0001, now + 0.04);
+            source.stop(now + 0.045);
+          } catch {
+            try {
+              source.stop();
+            } catch {
+              // ignore
+            }
+          }
+          finish('aborted');
+        },
+      };
+
+      source.onended = () => finish('ended');
+      showVoiceoverStopPill(activeVoiceover.label);
+      source.start();
+    });
+
+    if (awaitCompletion) {
+      await completionPromise;
+    }
+
+    const fitsWindow = typeof windowMs === 'number' && windowMs > 0 ? durationMs <= windowMs : undefined;
+    const overflowMs = typeof windowMs === 'number' && windowMs > 0 ? Math.max(0, durationMs - windowMs) : undefined;
+
+    return {
+      ok: true,
+      action: 'speak',
+      mode: 'web_audio',
+      durationMs,
+      radioFx,
+      completed: Boolean(awaitCompletion),
+      duck: duck ? { enabled: true, volume: duckVolume, ...duckInfo } : { enabled: false },
+      ...(fitsWindow !== undefined ? { windowMs, fitsWindow, overflowMs } : {}),
+      environment: env,
+      ...(env.warnings.length ? { warnings: env.warnings } : {}),
+    };
+  }
+
+  function ensureVoiceoverScheduler() {
+    if (voiceoverSchedulerTimer || scheduledVoiceovers.size === 0) return;
+    voiceoverSchedulerTimer = setInterval(() => {
+      if (scheduledVoiceovers.size === 0) {
+        clearInterval(voiceoverSchedulerTimer);
+        voiceoverSchedulerTimer = null;
+        return;
+      }
+
+      const now = Date.now();
+      const data = Spicetify.Player.data;
+      const curUri = data?.item?.uri || null;
+      const isPlaying = Boolean(Spicetify.Player.isPlaying?.() ?? (data ? !data.isPaused : false));
+      const progressMs = Spicetify.Player.getProgress?.() ?? data?.positionAsOfTimestamp ?? 0;
+
+      for (const [id, job] of Array.from(scheduledVoiceovers.entries())) {
+        if (job.expiresAt && now > job.expiresAt) {
+          scheduledVoiceovers.delete(id);
+          continue;
+        }
+
+        let shouldFire = false;
+        if (job.triggerMode === 'delay') {
+          if (now >= job.fireAtEpochMs) shouldFire = true;
+        } else if (job.triggerMode === 'progress') {
+          if (curUri && job.targetTrackUri && curUri !== job.targetTrackUri) {
+            // Track changed away from the scheduled interlude track -> expire cleanly
+            scheduledVoiceovers.delete(id);
+            continue;
+          }
+          if (
+            isPlaying &&
+            (!job.targetTrackUri || curUri === job.targetTrackUri) &&
+            progressMs >= job.triggerAtProgressMs &&
+            progressMs <= job.triggerAtProgressMs + 3500
+          ) {
+            shouldFire = true;
+          }
+        } else if (job.triggerMode === 'track_entry') {
+          const offset = job.offsetMs || 0;
+          if (
+            isPlaying &&
+            curUri === job.triggerOnTrackUri &&
+            progressMs >= offset &&
+            progressMs <= offset + 4500
+          ) {
+            shouldFire = true;
+          }
+        }
+
+        if (shouldFire) {
+          scheduledVoiceovers.delete(id);
+          playVoiceoverNow(job.params, job.audioBuffer).catch(() => {
+            // non-fatal scheduled playback failure
+          });
+        }
+      }
+
+      if (scheduledVoiceovers.size === 0 && voiceoverSchedulerTimer) {
+        clearInterval(voiceoverSchedulerTimer);
+        voiceoverSchedulerTimer = null;
+      }
+    }, 80);
+  }
+
+  async function scheduleVoiceover(params = {}) {
+    if (scheduledVoiceovers.size >= MAX_SCHEDULED_VOICEOVERS) {
+      // Evict oldest job to keep memory bounded
+      const oldestKey = scheduledVoiceovers.keys().next().value;
+      if (oldestKey) scheduledVoiceovers.delete(oldestKey);
+    }
+
+    const env = await inspectVoiceoverEnvironment();
+    let audioBuffer = null;
+    let durationMs = null;
+
+    if (params.audioBase64) {
+      audioBuffer = await decodeVoiceoverBuffer(params.audioBase64);
+      durationMs = Math.round(audioBuffer.duration * 1000);
+      assertVoiceoverDurationSane(durationMs, {
+        text: params.text,
+        maxDurationMs: params.maxDurationMs,
+        skipSanityCheck: params.skipSanityCheck,
+      });
+    } else if (!params.useSpeechSynthesis) {
+      throw new Error('audioBase64 or useSpeechSynthesis=true is required for action="schedule".');
+    }
+
+    const curUri = Spicetify.Player.data?.item?.uri || null;
+    let triggerMode = null;
+    let triggerSummary = {};
+    const job = {
+      id: `vo_${voiceoverJobSeq++}`,
+      createdAt: Date.now(),
+      expiresAt: Date.now() + clampNum(params.ttlMs ?? 15 * 60 * 1000, 5000, 60 * 60 * 1000),
+      audioBuffer,
+      durationMs,
+      label: params.label || (params.text ? String(params.text).slice(0, 80) : 'scheduled-voiceover'),
+      params: { ...params, audioBase64: audioBuffer ? undefined : params.audioBase64, awaitCompletion: false },
+    };
+
+    if (typeof params.delayMs === 'number') {
+      triggerMode = 'delay';
+      job.triggerMode = 'delay';
+      job.fireAtEpochMs = Date.now() + Math.max(0, Math.round(params.delayMs));
+      triggerSummary = { triggerMode, delayMs: Math.max(0, Math.round(params.delayMs)) };
+    } else if (params.triggerOnTrackUri) {
+      triggerMode = 'track_entry';
+      job.triggerMode = 'track_entry';
+      job.triggerOnTrackUri = params.triggerOnTrackUri;
+      job.offsetMs = Math.max(0, Math.round(params.offsetMs ?? 300));
+      triggerSummary = {
+        triggerMode,
+        triggerOnTrackUri: job.triggerOnTrackUri,
+        offsetMs: job.offsetMs,
+      };
+    } else if (typeof params.triggerAtProgressMs === 'number') {
+      triggerMode = 'progress';
+      job.triggerMode = 'progress';
+      job.triggerAtProgressMs = Math.max(0, Math.round(params.triggerAtProgressMs));
+      job.targetTrackUri = params.targetTrackUri || curUri;
+      triggerSummary = {
+        triggerMode,
+        triggerAtProgressMs: job.triggerAtProgressMs,
+        targetTrackUri: job.targetTrackUri,
+      };
+    } else {
+      throw new Error(
+        'action="schedule" requires one of: triggerAtProgressMs (interlude cue), triggerOnTrackUri (upcoming track entry), or delayMs.'
+      );
+    }
+
+    scheduledVoiceovers.set(job.id, job);
+    ensureVoiceoverScheduler();
+
+    const windowMs = params.windowMs;
+    const fitsWindow =
+      typeof windowMs === 'number' && windowMs > 0 && durationMs !== null ? durationMs <= windowMs : undefined;
+    const overflowMs =
+      typeof windowMs === 'number' && windowMs > 0 && durationMs !== null
+        ? Math.max(0, durationMs - windowMs)
+        : undefined;
+
+    return {
+      ok: true,
+      action: 'schedule',
+      jobId: job.id,
+      durationMs,
+      ...triggerSummary,
+      ...(fitsWindow !== undefined ? { windowMs, fitsWindow, overflowMs } : {}),
+      scheduledCount: scheduledVoiceovers.size,
+      environment: env,
+      ...(env.warnings.length ? { warnings: env.warnings } : {}),
+    };
+  }
+
+  function cancelScheduledVoiceovers(jobId) {
+    const cancelled = [];
+    if (jobId) {
+      if (scheduledVoiceovers.delete(jobId)) cancelled.push(jobId);
+    } else {
+      for (const id of scheduledVoiceovers.keys()) cancelled.push(id);
+      scheduledVoiceovers.clear();
+    }
+    if (scheduledVoiceovers.size === 0 && voiceoverSchedulerTimer) {
+      clearInterval(voiceoverSchedulerTimer);
+      voiceoverSchedulerTimer = null;
+    }
+    return cancelled;
+  }
+
+  async function getVoiceoverStatus() {
+    const env = await inspectVoiceoverEnvironment();
+    const scheduled = Array.from(scheduledVoiceovers.values()).map((j) => ({
+      jobId: j.id,
+      label: j.label,
+      triggerMode: j.triggerMode,
+      durationMs: j.durationMs,
+      ...(j.triggerMode === 'progress'
+        ? { triggerAtProgressMs: j.triggerAtProgressMs, targetTrackUri: j.targetTrackUri }
+        : j.triggerMode === 'track_entry'
+          ? { triggerOnTrackUri: j.triggerOnTrackUri, offsetMs: j.offsetMs }
+          : { firesInMs: Math.max(0, j.fireAtEpochMs - Date.now()) }),
+    }));
+
+    return {
+      ok: true,
+      active: activeVoiceover
+        ? {
+            mode: activeVoiceover.mode,
+            label: activeVoiceover.label,
+            elapsedMs: Date.now() - activeVoiceover.startedAt,
+            durationMs: activeVoiceover.durationMs,
+            radioFx: activeVoiceover.radioFx || null,
+          }
+        : null,
+      ducking: activeDuckState
+        ? { active: true, mode: activeDuckState.mode, targetVolume: activeDuckState.targetVolume }
+        : { active: false },
+      scheduled,
+      environment: env,
+    };
+  }
 
   // =========================================================
   // AI DJ Internal Helpers
@@ -2773,9 +3739,9 @@
     return 0.5 - 0.5 * Math.cos(Math.PI * x);
   }
 
-  async function runAudioRamp({ durationMs, curve, isCancelled, onStep }) {
-    const stepMs = 35;
-    const steps = Math.max(1, Math.round(durationMs / stepMs));
+  async function runAudioRamp({ durationMs, curve, stepMs = 25, isCancelled, onStep }) {
+    const tickMs = Math.max(12, Math.round(stepMs));
+    const steps = Math.max(1, Math.round(durationMs / tickMs));
     for (let i = 1; i <= steps; i++) {
       if (isCancelled()) return;
       const eased = easeCurve(i / steps, curve);
@@ -2784,7 +3750,7 @@
       } catch {
         // ignore transient player/EQ error during ramp
       }
-      if (i < steps) await sleep(stepMs);
+      if (i < steps) await sleep(tickMs);
     }
   }
 
@@ -3250,6 +4216,60 @@
       }
       .smcp-btn-text:hover:not(:disabled) {
         color: var(--spice-text, #ffffff);
+      }
+      .smcp-vo-pill {
+        position: fixed;
+        right: 20px;
+        bottom: 102px;
+        z-index: 99999;
+        display: inline-flex;
+        align-items: center;
+        gap: 10px;
+        max-width: 340px;
+        padding: 8px 10px 8px 14px;
+        border-radius: 999px;
+        background: rgba(18, 18, 20, 0.92);
+        border: 1px solid rgba(255, 255, 255, 0.16);
+        box-shadow: 0 10px 28px rgba(0, 0, 0, 0.45);
+        backdrop-filter: blur(12px);
+        color: #ffffff;
+        font-family: var(--font-family, inherit);
+        font-size: 12.5px;
+      }
+      .smcp-vo-dot {
+        width: 8px;
+        height: 8px;
+        border-radius: 999px;
+        background: #1ed760;
+        box-shadow: 0 0 0 3px rgba(30, 215, 96, 0.25);
+        flex-shrink: 0;
+        animation: smcp-pulse 1.2s ease-in-out infinite;
+      }
+      .smcp-vo-label {
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+        font-weight: 600;
+        color: rgba(255, 255, 255, 0.92);
+      }
+      .smcp-vo-stop {
+        flex-shrink: 0;
+        height: 26px;
+        padding: 0 12px;
+        border-radius: 999px;
+        border: none;
+        background: #ef4444;
+        color: #ffffff;
+        font-size: 12px;
+        font-weight: 700;
+        cursor: pointer;
+        transition: filter 120ms ease, transform 120ms ease;
+      }
+      .smcp-vo-stop:hover {
+        filter: brightness(1.1);
+      }
+      .smcp-vo-stop:active {
+        transform: scale(0.95);
       }
     `;
     document.head.appendChild(style);

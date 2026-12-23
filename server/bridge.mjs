@@ -335,7 +335,7 @@ export class SpicetifyBridge {
         let size = 0;
         for await (const chunk of req) {
           size += chunk.length;
-          if (size > 2 * 1024 * 1024) {
+          if (size > 8 * 1024 * 1024) {
             res.writeHead(413, { 'content-type': 'application/json' });
             res.end(JSON.stringify({ error: 'Payload too large' }));
             return;

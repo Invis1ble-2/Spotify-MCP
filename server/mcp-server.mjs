@@ -20,6 +20,7 @@ import {
   resolveStyleId,
   snapMsToBeatGrid,
 } from './dj-analyzer.mjs';
+import { maskTtsConfigForDisplay, resolveTtsConfig, resolveVoiceoverAudio, saveVoiceoverToFile } from './tts-client.mjs';
 import { renderTrackWaveformPng, renderTransitionWaveformPng } from './waveform-renderer.mjs';
 
 function okResult(data) {
@@ -734,7 +735,7 @@ export function createSpicetifyMcpServer(bridge) {
 
   server.tool(
     'dj_live_switch',
-    'Immediately switch playback right now with DJ-style smoothing and optional cue-point drop (e.g. drop straight into a chorus/Wordplay hook). Mode "smooth_fade" executes a millisecond-precision volume ramp + optional real-time 6-band EQ sweep (bass_cut/low_pass/high_pass), jumps to startAtMs, and smoothly fades back in while safely restoring original volume & EQ. Mode "crossfade" triggers Spotify native crossfade.',
+    'Immediately switch playback right now with DJ-style smoothing, optional cue-point drop (e.g. drop straight into a chorus/Wordplay hook), and optional AI DJ voiceover handoff (pre-synthesized via the configured OpenAI-compatible TTS endpoint, local audioPath, or audioBase64 so there is zero dead air). Mode "smooth_fade" executes a millisecond-precision volume ramp + optional real-time 6-band EQ sweep, jumps to startAtMs, and smoothly fades back in while safely restoring original volume & EQ. Mode "crossfade" triggers Spotify native crossfade.',
     {
       targetUri: z.string().min(1).describe('Spotify track URI to switch to.'),
       contextUri: z.string().optional().describe('Optional playlist/album context URI to play within.'),
@@ -777,10 +778,301 @@ export function createSpicetifyMcpServer(bridge) {
         .max(12000)
         .default(5000)
         .describe('Native crossfade duration when mode="crossfade" (1000..12000ms).'),
+      voiceover: z
+        .object({
+          text: z.string().min(1).max(2000).optional().describe('DJ handoff script synthesized via configured TTS endpoint before switching.'),
+          audioPath: z.string().min(1).optional().describe('Pre-rendered local audio file path (.mp3/.wav/.ogg/.m4a).'),
+          audioBase64: z.string().min(1).optional().describe('Inline base64 audio payload.'),
+          useSpeechSynthesis: z.boolean().optional().describe('Use Chromium window.speechSynthesis fallback instead of TTS endpoint.'),
+          timing: z
+            .enum(['before_switch', 'during_switch', 'after_switch'])
+            .default('during_switch')
+            .describe('"before_switch" (speak then switch), "during_switch" (talk across the switch over Track B intro, default), or "after_switch" (switch then speak).'),
+          switchDelayMs: z
+            .number()
+            .int()
+            .min(0)
+            .max(15000)
+            .optional()
+            .describe('When timing="during_switch", delay in ms after voiceover begins before switching tracks (default min(1800ms, 45% of voiceover)).'),
+          duckVolume: z.number().min(0).max(1).default(0.5).describe('Music volume multiplier while ducked (0..1; always duck, adapt per track density/loudness — e.g. 0.58–0.68 quiet/sparse intros, 0.45–0.55 standard grooves, 0.35–0.45 dense/loud drops; default 0.5).'),
+          duckFadeInMs: z.number().int().min(0).max(5000).default(900).describe('Smooth S-curve duck fade-down duration in ms (default 900).'),
+          duckFadeOutMs: z.number().int().min(0).max(5000).default(1400).describe('Smooth S-curve duck fade-up restore duration in ms (default 1400).'),
+          duckSingAlong: z.boolean().default(false).describe('Also temporarily dip Track vocals via SingAlongAPI while speaking.'),
+          duckMidEq: z.boolean().default(false).describe('Also carve 1kHz/2.4kHz mid pocket while speaking.'),
+          radioFx: z.enum(['none', 'warm', 'broadcast']).default('none').describe('Optional Web Audio voice EQ/compressor chain: "none" (raw native voice, default), "warm", or "broadcast".'),
+          voiceVolume: z.number().min(0.05).max(2.0).default(1.0).describe('Voiceover output gain (0.05..2.0, default 1.0).'),
+          maxDurationMs: z.number().int().min(2000).max(120000).default(35000).describe('Safety cap in ms to auto-abort runaway/looping TTS audio before playback (default 35000).'),
+          skipSanityCheck: z.boolean().default(false).describe('Disable text-length vs audio-duration runaway loop check (default false).'),
+          ttsBaseUrl: z.string().optional().describe('Optional per-call OpenAI-compatible TTS base URL override.'),
+          ttsApiKey: z.string().optional().describe('Optional per-call TTS Bearer API key override.'),
+          ttsModel: z.string().optional().describe('Optional per-call TTS model override.'),
+          ttsVoice: z.string().optional().describe('Optional per-call TTS voice override.'),
+          ttsFormat: z.enum(['mp3', 'wav', 'opus', 'aac', 'flac']).optional().describe('Optional per-call audio format override.'),
+          ttsSpeed: z.number().min(0.25).max(4.0).optional().describe('Optional per-call TTS speech rate override.'),
+          ttsInstructions: z.string().max(1000).optional().describe('Optional style instructions (e.g. gpt-4o-mini-tts).'),
+        })
+        .optional()
+        .describe('Optional AI DJ transition voiceover synchronized with the live switch.'),
     },
     async (params) => {
-      const timeoutMs = Math.max(20000, (params.fadeOutMs || 0) + (params.fadeInMs || 0) + 12000);
-      return invoke('dj_live_switch', params, timeoutMs);
+      try {
+        let forwardParams = { ...params };
+        let ttsMeta = null;
+
+        if (params.voiceover) {
+          const resolved = await resolveVoiceoverAudio(params.voiceover);
+          const {
+            audioPath: _ap,
+            ttsBaseUrl: _u,
+            ttsApiKey: _k,
+            ttsModel: _m,
+            ttsVoice: _v,
+            ttsFormat: _f,
+            ttsSpeed: _s,
+            ttsInstructions: _i,
+            ...voClientParams
+          } = params.voiceover;
+          forwardParams = {
+            ...params,
+            voiceover: {
+              ...voClientParams,
+              ...(resolved.audioBase64 ? { audioBase64: resolved.audioBase64 } : {}),
+            },
+          };
+          ttsMeta = {
+            source: resolved.source,
+            bytes: resolved.bytes,
+            ...(resolved.latencyMs !== undefined ? { synthLatencyMs: resolved.latencyMs } : {}),
+            ...(resolved.endpoint ? { endpoint: resolved.endpoint } : {}),
+            ...(resolved.voice ? { voice: resolved.voice } : {}),
+          };
+        }
+
+        const extraVoMs = params.voiceover?.timing === 'before_switch' ? 45000 : 8000;
+        const timeoutMs = Math.max(20000, (params.fadeOutMs || 0) + (params.fadeInMs || 0) + 12000 + extraVoMs);
+        const res = await bridge.call('dj_live_switch', forwardParams, timeoutMs);
+        return okResult(ttsMeta ? { ...res, tts: ttsMeta } : res);
+      } catch (err) {
+        return errResult(err);
+      }
+    }
+  );
+
+  server.tool(
+    'dj_voiceover',
+    'Synthesize, preview, speak, or schedule AI DJ voiceovers directly over Spotify Desktop playback using smooth 50Hz S-curve music ducking (probing PlaybackService.duck where supported and automatically falling back on Desktop builds where it is stubbed to NOT_AVAILABLE), optional SingAlong vocal-stem attenuation + mid-EQ vocal pocket, raw native Web Audio playback (with optional warm/broadcast FX), an automatic runaway-loop duration gate, and an in-Spotify 1-click Stop pill. Works with ANY OpenAI-compatible POST /v1/audio/speech TTS endpoint, pre-rendered audioPath, inline audioBase64, or browser speechSynthesis. Recommended safe workflow: call action="synthesize" first to save & audition/verify the audio clip, then pass the exact verified audioPath to action="speak"|"schedule" or dj_live_switch(voiceover={ audioPath }).',
+    {
+      action: z
+        .enum(['speak', 'schedule', 'synthesize', 'stop', 'cancel', 'status', 'duck'])
+        .default('speak')
+        .describe('"synthesize" (generate & save TTS clip to disk for preview/verification WITHOUT playing in Spotify), "speak" (play now), "schedule" (pre-buffer & trigger at interlude ms / track entry / delay), "stop" (stop active voiceover & restore ducking), "cancel" (cancel scheduled jobs), "status" (inspect TTS config, active/scheduled voiceovers, ducking & WASAPI state), or "duck" (manual music ducking start/stop).'),
+      savePath: z
+        .string()
+        .min(1)
+        .optional()
+        .describe('For action="synthesize": optional output file path (defaults to ~/.spicetify-mcp/voiceover-cache/vo-<ts>.<ext>).'),
+      text: z
+        .string()
+        .min(1)
+        .max(2000)
+        .optional()
+        .describe('Voiceover script to synthesize via configured OpenAI-compatible TTS endpoint (or browser speechSynthesis when useSpeechSynthesis=true).'),
+      audioPath: z
+        .string()
+        .min(1)
+        .optional()
+        .describe('Local audio file path (.mp3/.wav/.ogg/.m4a/.flac, <=5 MB) to play directly without calling a TTS server.'),
+      audioBase64: z.string().min(1).optional().describe('Inline base64-encoded audio payload (<=5 MB raw).'),
+      useSpeechSynthesis: z
+        .boolean()
+        .default(false)
+        .describe('Zero-setup fallback using Chromium window.speechSynthesis when no TTS server or audio file is provided.'),
+      speechVoice: z.string().optional().describe('Voice name/lang substring when useSpeechSynthesis=true.'),
+      speechLang: z.string().optional().describe('BCP-47 language tag (e.g. "en-US", "zh-CN") when useSpeechSynthesis=true.'),
+      speechRate: z.number().min(0.5).max(2.0).optional().describe('Speech rate when useSpeechSynthesis=true.'),
+      speechPitch: z.number().min(0.5).max(2.0).optional().describe('Speech pitch when useSpeechSynthesis=true.'),
+      // Smooth music ducking & mixing controls
+      duck: z.boolean().default(true).describe('Smoothly duck Spotify music while speaking (default true).'),
+      duckAction: z.enum(['start', 'stop']).optional().describe('For action="duck": "start" or "stop" music ducking.'),
+      duckVolume: z.number().min(0).max(1).default(0.5).describe('Music volume multiplier while ducked (0.0..1.0; always keep duck=true and adapt depth to track loudness/density — e.g. 0.58–0.68 quiet/ambient intros, 0.45–0.55 normal grooves/interludes, 0.35–0.45 loud/dense drops; default 0.5).'),
+      duckFadeInMs: z.number().int().min(0).max(5000).default(900).describe('Smooth S-curve fade-down duration into ducking (ms, default 900).'),
+      duckFadeOutMs: z.number().int().min(0).max(5000).default(1400).describe('Smooth S-curve fade-up duration restoring music after voiceover ends (ms, default 1400).'),
+      fadeMs: z.number().int().min(0).max(5000).optional().describe('Alias fade duration in ms for action="duck".'),
+      duckSingAlong: z
+        .boolean()
+        .default(false)
+        .describe('Temporarily attenuate the track’s vocal stem via Spotify SingAlongAPI while speaking (great for talking over sung sections).'),
+      singAlongVocalVolume: z
+        .number()
+        .min(0)
+        .max(1)
+        .default(0.15)
+        .describe('Target SingAlong vocal stem level when duckSingAlong=true (default 0.15).'),
+      duckMidEq: z
+        .boolean()
+        .default(false)
+        .describe('Temporarily carve 1kHz/2.4kHz mids on EqualizerAPI while speaking so voice cuts cleanly through dense mixes.'),
+      radioFx: z
+        .enum(['none', 'warm', 'broadcast'])
+        .default('none')
+        .describe('Optional Web Audio voice FX chain: "none" (raw native voice playback, default), "warm" (85Hz HPF + low warmth), or "broadcast" (HPF + warmth + 3.2kHz clarity + compressor).'),
+      voiceVolume: z.number().min(0.05).max(2.0).default(1.0).describe('Voiceover output gain multiplier (0.05..2.0, default 1.0).'),
+      maxDurationMs: z
+        .number()
+        .int()
+        .min(2000)
+        .max(120000)
+        .default(35000)
+        .describe('Safety cap in ms to auto-abort runaway/looping TTS audio before playback (default 35000).'),
+      skipSanityCheck: z
+        .boolean()
+        .default(false)
+        .describe('Disable text-length vs audio-duration runaway loop check (default false).'),
+      awaitCompletion: z
+        .boolean()
+        .default(false)
+        .describe('For action="speak": if true, wait until voiceover finishes and music restores before returning (default false).'),
+      // Interlude / upcoming-track scheduler params (action="schedule")
+      triggerAtProgressMs: z
+        .number()
+        .int()
+        .min(0)
+        .optional()
+        .describe('For action="schedule": fire when current track (or targetTrackUri) reaches this millisecond timestamp (e.g. start of instrumental interlude).'),
+      targetTrackUri: z
+        .string()
+        .optional()
+        .describe('For action="schedule" with triggerAtProgressMs: track URI to watch (defaults to currently playing track).'),
+      triggerOnTrackUri: z
+        .string()
+        .optional()
+        .describe('For action="schedule": fire when Spotify transitions to this upcoming track URI (great for Mixed Playlist / Set Switch intros).'),
+      offsetMs: z
+        .number()
+        .int()
+        .min(0)
+        .max(60000)
+        .default(300)
+        .describe('For action="schedule" with triggerOnTrackUri: delay into the incoming track before speaking (ms, default 300).'),
+      delayMs: z
+        .number()
+        .int()
+        .min(0)
+        .max(600000)
+        .optional()
+        .describe('For action="schedule": fire after a fixed wall-clock delay in ms.'),
+      windowMs: z
+        .number()
+        .int()
+        .min(500)
+        .max(120000)
+        .optional()
+        .describe('Optional target interlude/intro window length in ms to report fitsWindow / overflowMs diagnostics.'),
+      ttlMs: z
+        .number()
+        .int()
+        .min(5000)
+        .max(3600000)
+        .optional()
+        .describe('For action="schedule": expiration TTL in ms (default 900000 = 15 min).'),
+      jobId: z.string().optional().describe('Scheduled job ID to cancel when action="cancel" (omit to cancel all).'),
+      cancelScheduled: z.boolean().default(false).describe('For action="stop": also cancel all pending scheduled voiceovers.'),
+      label: z.string().max(120).optional().describe('Optional human-readable label for status tracking.'),
+      // Pluggable OpenAI-compatible TTS overrides (optional; defaults come from SPICETIFY_MCP_TTS_* env or ~/.spicetify-mcp/config.json)
+      ttsBaseUrl: z
+        .string()
+        .optional()
+        .describe('OpenAI-compatible TTS base URL override (e.g. "http://127.0.0.1:8880", "https://api.openai.com/v1").'),
+      ttsApiKey: z.string().optional().describe('Bearer API key override for the TTS endpoint.'),
+      ttsModel: z.string().optional().describe('TTS model name override (e.g. "tts-1", "gpt-4o-mini-tts", "qwen3-tts").'),
+      ttsVoice: z.string().optional().describe('TTS voice identifier override.'),
+      ttsFormat: z.enum(['mp3', 'wav', 'opus', 'aac', 'flac']).optional().describe('Requested TTS response format override.'),
+      ttsSpeed: z.number().min(0.25).max(4.0).optional().describe('TTS speech speed override (0.25..4.0).'),
+      ttsInstructions: z.string().max(1000).optional().describe('Optional style prompt for endpoints supporting instructions (e.g. gpt-4o-mini-tts).'),
+      ttsTimeoutMs: z.number().int().min(3000).max(180000).optional().describe('HTTP timeout for TTS synthesis in ms (default 60000).'),
+    },
+    async (params) => {
+      try {
+        const { action } = params;
+
+        if (action === 'status') {
+          const ttsConfig = maskTtsConfigForDisplay(resolveTtsConfig(params));
+          const res = await bridge.call('dj_voiceover', { action: 'status' }, 10000);
+          return okResult({ ...res, ttsConfig });
+        }
+
+        if (action === 'stop' || action === 'cancel' || action === 'duck') {
+          const res = await bridge.call('dj_voiceover', params, 15000);
+          return okResult(res);
+        }
+
+        if (action === 'synthesize') {
+          if (!params.text && !params.audioBase64 && !params.audioPath) {
+            throw new Error('action="synthesize" requires text (or audioBase64/audioPath).');
+          }
+          const resolved = await resolveVoiceoverAudio(params);
+          const saved = await saveVoiceoverToFile(resolved, params.savePath);
+          return okResult({
+            ok: true,
+            action: 'synthesize',
+            audioPath: saved.audioPath,
+            bytes: saved.bytes,
+            mimeType: resolved.mimeType || null,
+            ...(resolved.reportedDurationMs ? { durationMs: resolved.reportedDurationMs } : {}),
+            tts: {
+              source: resolved.source,
+              ...(resolved.latencyMs !== undefined ? { synthLatencyMs: resolved.latencyMs } : {}),
+              ...(resolved.endpoint ? { endpoint: resolved.endpoint } : {}),
+              ...(resolved.model ? { model: resolved.model } : {}),
+              ...(resolved.voice ? { voice: resolved.voice } : {}),
+              ...(resolved.speed !== undefined ? { speed: resolved.speed } : {}),
+            },
+            tip: 'Preview/verify audioPath first, then pass audioPath directly to dj_voiceover(action="speak"|"schedule") or dj_live_switch(voiceover={ audioPath }) for deterministic playback.',
+          });
+        }
+
+        // action === 'speak' or 'schedule': resolve/synthesize audio on Node server first
+        const resolved = await resolveVoiceoverAudio(params);
+        const {
+          audioPath: _ap,
+          savePath: _sp,
+          ttsBaseUrl: _u,
+          ttsApiKey: _k,
+          ttsModel: _m,
+          ttsVoice: _v,
+          ttsFormat: _f,
+          ttsSpeed: _s,
+          ttsInstructions: _i,
+          ttsTimeoutMs: _t,
+          ...clientParams
+        } = params;
+
+        const timeoutMs = action === 'speak' && params.awaitCompletion ? 90000 : 25000;
+        const res = await bridge.call(
+          'dj_voiceover',
+          {
+            ...clientParams,
+            ...(resolved.audioBase64 ? { audioBase64: resolved.audioBase64 } : {}),
+          },
+          timeoutMs
+        );
+
+        return okResult({
+          ...res,
+          tts: {
+            source: resolved.source,
+            bytes: resolved.bytes,
+            ...(resolved.latencyMs !== undefined ? { synthLatencyMs: resolved.latencyMs } : {}),
+            ...(resolved.endpoint ? { endpoint: resolved.endpoint } : {}),
+            ...(resolved.model ? { model: resolved.model } : {}),
+            ...(resolved.voice ? { voice: resolved.voice } : {}),
+            ...(resolved.audioPath ? { audioPath: resolved.audioPath } : {}),
+          },
+        });
+      } catch (err) {
+        return errResult(err);
+      }
     }
   );
 

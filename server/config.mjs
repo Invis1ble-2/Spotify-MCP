@@ -35,13 +35,26 @@ export function loadOrCreateConfig() {
 
   const port = Number(process.env.SPICETIFY_MCP_PORT) || saved.port || DEFAULT_PORT;
   const token = process.env.SPICETIFY_MCP_TOKEN || saved.token;
+  const tts = saved.tts && typeof saved.tts === 'object' ? saved.tts : {};
 
   return {
     host: DEFAULT_HOST,
     port,
     token,
+    tts,
     configFile: CONFIG_FILE,
   };
+}
+
+function readRawConfig() {
+  try {
+    if (fs.existsSync(CONFIG_FILE)) {
+      return JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf8'));
+    }
+  } catch {
+    // ignore
+  }
+  return {};
 }
 
 export function savePort(port) {
@@ -50,10 +63,48 @@ export function savePort(port) {
     throw new Error('Port must be an integer between 1024 and 65535');
   }
   const current = loadOrCreateConfig();
-  const next = { token: current.token, port: num };
+  const raw = readRawConfig();
+  const next = { ...raw, token: current.token, port: num };
   fs.mkdirSync(CONFIG_DIR, { recursive: true });
   fs.writeFileSync(CONFIG_FILE, JSON.stringify(next, null, 2) + '\n', { mode: 0o600 });
   return { ...current, port: num };
+}
+
+export function saveTtsConfig(patch = {}) {
+  const current = loadOrCreateConfig();
+  const raw = readRawConfig();
+  const nextTts = { ...(raw.tts && typeof raw.tts === 'object' ? raw.tts : {}) };
+
+  if (patch.clear) {
+    delete raw.tts;
+  } else {
+    for (const key of ['baseUrl', 'apiKey', 'model', 'voice', 'format', 'instructions']) {
+      if (patch[key] !== undefined) {
+        if (patch[key] === '' || patch[key] === null) delete nextTts[key];
+        else nextTts[key] = String(patch[key]);
+      }
+    }
+    if (patch.speed !== undefined) {
+      const s = Number(patch.speed);
+      if (!Number.isFinite(s) || s < 0.25 || s > 4.0) {
+        throw new Error('TTS speed must be a number between 0.25 and 4.0');
+      }
+      nextTts.speed = s;
+    }
+    if (patch.timeoutMs !== undefined) {
+      const t = Number(patch.timeoutMs);
+      if (!Number.isFinite(t) || t < 3000 || t > 180000) {
+        throw new Error('TTS timeoutMs must be between 3000 and 180000');
+      }
+      nextTts.timeoutMs = Math.round(t);
+    }
+    raw.tts = nextTts;
+  }
+
+  const next = { ...raw, token: current.token, port: current.port };
+  fs.mkdirSync(CONFIG_DIR, { recursive: true });
+  fs.writeFileSync(CONFIG_FILE, JSON.stringify(next, null, 2) + '\n', { mode: 0o600 });
+  return { ...current, tts: raw.tts || {} };
 }
 
 export function detectSpotifyXpuiDir() {
