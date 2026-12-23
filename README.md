@@ -12,57 +12,11 @@ Lightweight **standalone** MCP server bridging AI agents (Antigravity, Codex, Cl
 
 ## Let an AI Agent Install It for You
 
-If you use an AI coding agent (**Antigravity, Codex, Claude Code, DeepSeek Harness, Cursor**, etc.), just paste this prompt to your agent:
+Using an AI coding agent (**Antigravity, Codex, Claude Code, DeepSeek Harness, Cursor**, etc.)? Just send this prompt — the agent will follow [AGENT_INSTALL.md](./AGENT_INSTALL.md) to ask for a permanent directory, check/install prerequisites, patch Spotify Desktop, verify with `doctor --deep`, and wire **both** the MCP server and the 3 Agent Skills into your chosen harness(es):
 
 ```text
-Please install and set up https://github.com/Invis1ble-2/Spotify-MCP for me following the "Let an AI Agent Install It for You" guide in its README — including both the MCP server and the Agent Skills.
+Please follow AGENT_INSTALL.md in https://github.com/Invis1ble-2/Spotify-MCP to install Spotify MCP for me, and wire both the MCP server and its Agent Skills into my agent harness.
 ```
-
-### Instructions for the AI Agent
-
-When helping a user install **Spotify MCP**, follow these 5 steps in order:
-
-1. **Ask for a permanent install directory first (CRITICAL)**
-   - **NEVER** clone or install into a temporary or ephemeral working folder (such as `scratch/`, `/tmp`, `%TEMP%`, `.gemini/brain/...`, or a throwaway agent sandbox). The MCP server config points directly to `<install-dir>/server/index.mjs`, so temporary directories will break after the session ends.
-   - Ask the user where they want to keep `Spotify-MCP` permanently (e.g., `D:\Spotify-MCP`, `~/tools/Spotify-MCP`, or `~/.local/share/Spotify-MCP`) before cloning.
-
-2. **Check & install machine prerequisites**
-   - Verify that `git`, **Node.js `>= 20.0.0`**, `npm`, and official **Spotify Desktop** are installed on the machine.
-   - If `Node.js >= 20` or `git` is missing or outdated, proactively install it for the user (using `winget` on Windows, `brew` on macOS, or `apt`/`dnf`/`nvm` on Linux) before continuing.
-
-3. **Clone, install dependencies, patch Spotify Desktop & verify**
-   - Clone into the user's chosen permanent directory and run the zero-Spicetify patcher:
-     ```bash
-     git clone https://github.com/Invis1ble-2/Spotify-MCP.git "<permanent-install-dir>"
-     cd "<permanent-install-dir>"
-     npm install
-     node cli.mjs install
-     ```
-   - `node cli.mjs install` works out of the box on vanilla Spotify Desktop (**standalone mode**, zero Spicetify) and automatically detects & preserves existing Spicetify themes (**coexist mode**, zero Spicetify CLI calls).
-   - Restart Spotify Desktop (or ask the user to restart it), then run:
-     ```bash
-     node cli.mjs doctor --deep
-     ```
-     Confirm that `Platform Discovery`, `Cosmos & Auth`, `GraphQL Coverage (17/17)`, `MetadataExtensions`, and `Spotify Services` all report `[PASS]`.
-
-4. **Ask which agent harness(es) to wire into — and wire BOTH MCP + Skills**
-   - Ask the user which AI agent frameworks/harnesses they want to connect (they can pick multiple): **Antigravity**, **Codex**, **Claude Code**, **DeepSeek Harness**, **Cursor**, **Claude Desktop**, or another custom harness.
-   - For **every** harness the user chooses, deploy **both**:
-     1. **MCP Server entry** pointing to `node "<permanent-install-dir>/server/index.mjs"`;
-     2. **All 3 Agent Skills** (`skills/spotify-mcp-skill`, `skills/spotify-discovery`, `skills/spotify-dj`) copied into that harness's global skills directory — treat Skills as a first-class install step alongside MCP so the agent actually knows how to use all 31 tools.
-
-   | Agent Harness | MCP Server Config Location / Command | Global Skills Directory (copy all 3 folders under `skills/`) |
-   | :--- | :--- | :--- |
-   | **Antigravity** | Antigravity MCP config (`mcp_config.json` → `mcpServers.spotify`) | `~/.agents/skills/{spotify-mcp-skill,spotify-discovery,spotify-dj}` |
-   | **Codex** | `~/.codex/config.toml` (`[mcp_servers.spotify]`) | `~/.codex/skills/{spotify-mcp-skill,spotify-discovery,spotify-dj}` |
-   | **Claude Code** | `claude mcp add spotify -- node "<dir>/server/index.mjs"` (or `~/.claude.json`) | `~/.claude/skills/{spotify-mcp-skill,spotify-discovery,spotify-dj}` |
-   | **Cursor** | `~/.cursor/mcp.json` (`mcpServers.spotify`) | `~/.cursor/skills/` (or workspace `.cursor/skills/`) |
-   | **Claude Desktop** | `claude_desktop_config.json` (`mcpServers.spotify`) | N/A (MCP-only) |
-   | **DeepSeek Harness / Other** | Check or ask the user for that harness's MCP config file and add `spotify` | Check or ask the user for that harness's global skills directory and copy all 3 folders there |
-
-5. **Finish & remind**
-   - Remind the user to reload MCP servers (or start a fresh session) in each configured harness so all **31 tools + 3 skills** activate cleanly.
-   - Optionally let the user know they can plug in any OpenAI-compatible TTS endpoint later via `node cli.mjs set-tts --url ...` to unlock AI DJ voiceovers.
 
 ---
 

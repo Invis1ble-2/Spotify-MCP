@@ -12,57 +12,11 @@
 
 ## 让 Agent 帮你安装
 
-如果你正在使用 AI Agent（**Antigravity、Codex、Claude Code、DeepSeek Harness、Cursor** 等），直接把下面这句话发给你的 Agent 即可全自动完成安装与接入：
+如果你正在使用 AI Agent（**Antigravity、Codex、Claude Code、DeepSeek Harness、Cursor** 等），直接把下面这句话发给你的 Agent 即可。Agent 会自动读取 [AGENT_INSTALL.md](./AGENT_INSTALL.md)，先向你确认固定存放目录、检查并补齐 Node/Git 等依赖、注入 Spotify Desktop 并跑 `doctor --deep` 验证，再把 **MCP 服务 + 3 个配套 Skill** 一起接入你选用的 Agent 框架中：
 
 ```text
-请按照 https://github.com/Invis1ble-2/Spotify-MCP 仓库 README 中「让 Agent 帮你安装」的步骤，帮我完整安装 Spotify MCP，并把 MCP 服务和配套的 Agent Skills 一起接入我使用的 Agent 框架里。
+请按照 https://github.com/Invis1ble-2/Spotify-MCP 仓库中 AGENT_INSTALL.md 的安装步骤，帮我完整安装 Spotify MCP，并把 MCP 服务和配套的 Agent Skills 一起接入我使用的 Agent 框架里。
 ```
-
-### 给 AI Agent 的安装执行规范
-
-当你在协助用户安装 **Spotify MCP** 时，请严格按以下 5 步执行：
-
-1. **先询问用户要放在哪个「固定目录」（极其重要）**
-   - **绝对不要**把仓库克隆或安装到 Agent 的临时工作目录（例如 `scratch/`、`/tmp`、`%TEMP%`、`.gemini/brain/...` 或会话沙箱目录）。MCP 配置会直接引用 `<安装目录>/server/index.mjs`，一旦临时目录被清理服务就会失效。
-   - 动手克隆前，先问用户希望把 `Spotify-MCP` 长期存放在哪里（可推荐固定路径如 `D:\Spotify-MCP`、`~/tools/Spotify-MCP` 或 `~/.local/share/Spotify-MCP`）。
-
-2. **检查本机运行环境与依赖，缺什么顺手帮装好**
-   - 检查本机是否已安装 `git`、**Node.js（`>= 20.0.0`）**、`npm` 以及官方 **Spotify Desktop** 客户端。
-   - 如果缺少 `Node.js >= 20` 或 `git`（或版本过低），不要直接报错退出 —— 主动用系统包管理器帮用户装好（Windows 用 `winget`，macOS 用 `brew`，Linux 用 `apt`/`dnf`/`nvm`）再继续。
-
-3. **克隆仓库、安装依赖、注入 Spotify Desktop 并体检验证**
-   - 克隆到用户指定的固定目录，并执行零 Spicetify 注入：
-     ```bash
-     git clone https://github.com/Invis1ble-2/Spotify-MCP.git "<用户指定的固定目录>"
-     cd "<用户指定的固定目录>"
-     npm install
-     node cli.mjs install
-     ```
-   - `node cli.mjs install` 会自动识别环境：未装 Spicetify 时走 **Standalone 纯独立模式**；已装 Spicetify（如保留主题）时自动走 **Coexist 共存模式**，不调用 `spicetify` CLI，也不修改任何 Spotify JS 包。
-   - 重启 Spotify Desktop（或提示用户重启），然后运行深度体检确认全部接口就绪：
-     ```bash
-     node cli.mjs doctor --deep
-     ```
-     确认 `Platform Discovery`、`Cosmos & Auth`、`GraphQL Coverage (17/17)`、`MetadataExtensions` 和 `Spotify Services` 全部显示 `[PASS]`。
-
-4. **询问用户要接入哪些 Agent 框架，并把 MCP 和 Skill 一起接进去**
-   - 主动询问用户要把 Spotify MCP 接入到哪些 Agent 框架 / Harness 里（支持多选）：例如 **Antigravity**、**Codex**、**Claude Code**、**DeepSeek Harness**、**Cursor**、**Claude Desktop** 或其他自定义框架。
-   - 对用户选中的**每一个**框架，都要同时完成以下两项接入（**不要只接 MCP 漏掉 Skill！**）：
-     1. **接入 MCP Server**：在对应框架的 MCP 配置文件里注册 `spotify`，指向 `node "<固定安装目录>/server/index.mjs"`；
-     2. **部署配套 Agent Skills**：把 `<固定安装目录>/skills/` 下的 **3 个 Skill 文件夹**（`spotify-mcp-skill`、`spotify-discovery`、`spotify-dj`）一起部署到对应框架的全局 Skills 目录中，这样 Agent 才能发挥全部 31 个工具、深度挖歌与活电台 AI DJ 能力。
-
-   | Agent 框架 / Harness | MCP Server 配置路径或命令 | 全局 Skills 目录（将 `skills/` 下 3 个文件夹一并部署） |
-   | :--- | :--- | :--- |
-   | **Antigravity** | Antigravity MCP 配置（`mcp_config.json` → `mcpServers.spotify`） | `~/.agents/skills/{spotify-mcp-skill,spotify-discovery,spotify-dj}` |
-   | **Codex** | `~/.codex/config.toml`（`[mcp_servers.spotify]`） | `~/.codex/skills/{spotify-mcp-skill,spotify-discovery,spotify-dj}` |
-   | **Claude Code** | `claude mcp add spotify -- node "<目录>/server/index.mjs"`（或 `~/.claude.json`） | `~/.claude/skills/{spotify-mcp-skill,spotify-discovery,spotify-dj}` |
-   | **Cursor** | `~/.cursor/mcp.json`（`mcpServers.spotify`） | `~/.cursor/skills/`（或工作区 `.cursor/skills/`） |
-   | **Claude Desktop** | `claude_desktop_config.json`（`mcpServers.spotify`） | 无（仅 MCP） |
-   | **DeepSeek Harness / 其他框架** | 检查或询问用户该框架的 MCP 配置文件并写入 `spotify` | 检查或询问用户该框架的全局 Skills 目录并将 3 个目录一并部署进去 |
-
-5. **收尾提醒**
-   - 提醒用户在对应框架里重载 MCP Server（或新开一个对话），即可启用全部 **31 个工具 + 3 个 Skill**。
-   - 顺便告知用户：如果以后想玩 AI DJ 语音播报，可以随时运行 `node cli.mjs set-tts --url ...` 接入任意 OpenAI 兼容 TTS 接口（云端或本地均可）。
 
 ---
 
