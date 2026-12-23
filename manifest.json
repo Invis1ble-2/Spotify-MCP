@@ -1,9 +1,9 @@
 [
   {
-    "name": "Spicetify MCP",
-    "description": "Expose Spotify Desktop internal APIs to AI agents (Antigravity, Codex, Cursor, Claude) via MCP — no Developer App or OAuth required.",
+    "name": "Spotify MCP",
+    "description": "Standalone MCP bridge for Spotify Desktop — Living Radio AI DJ, voiceover, 24/7 listening history & crate-digging, no Developer App or Spicetify required.",
     "preview": "assets/preview.svg",
-    "main": "extension/spicetify-mcp.js",
+    "main": "extension/spotify-mcp-bridge.js",
     "readme": "README.md",
     "authors": [
       {

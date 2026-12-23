@@ -1,7 +1,7 @@
 {
   "name": "spotify-mcp",
-  "version": "0.5.0",
-  "description": "Lightweight MCP server for Spotify Desktop (powered by Spicetify internal APIs) — Living Radio AI DJ, voiceover, long-term listening history & crate-digging",
+  "version": "0.6.0",
+  "description": "Standalone zero-Spicetify MCP server for Spotify Desktop — Living Radio AI DJ, voiceover, 24/7 local listening history, mix log & crate-digging",
   "type": "module",
   "bin": {
     "spotify-mcp": "./server/index.mjs",
@@ -13,7 +13,9 @@
     "start": "node ./server/index.mjs",
     "install-ext": "node ./cli.mjs install",
     "uninstall-ext": "node ./cli.mjs uninstall",
+    "repair": "node ./cli.mjs repair",
     "doctor": "node ./cli.mjs doctor",
+    "doctor:deep": "node ./cli.mjs doctor --deep",
     "test": "node --test ./test/*.test.mjs"
   },
   "engines": {

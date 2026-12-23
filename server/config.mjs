@@ -7,6 +7,9 @@ export const DEFAULT_PORT = 29487;
 export const DEFAULT_HOST = '127.0.0.1';
 export const CONFIG_DIR = path.join(os.homedir(), '.spicetify-mcp');
 export const CONFIG_FILE = path.join(CONFIG_DIR, 'config.json');
+export const BACKUPS_DIR = path.join(CONFIG_DIR, 'backups');
+export const PATCH_STATE_FILE = path.join(CONFIG_DIR, 'patch-state.json');
+export const COMPAT_CACHE_FILE = path.join(CONFIG_DIR, 'compat-cache.json');
 
 export function loadOrCreateConfig() {
   let saved = {};
@@ -107,28 +110,48 @@ export function saveTtsConfig(patch = {}) {
   return { ...current, tts: raw.tts || {} };
 }
 
-export function detectSpotifyXpuiDir() {
-  if (process.env.SPOTIFY_XPUI_DIR && fs.existsSync(process.env.SPOTIFY_XPUI_DIR)) {
-    return process.env.SPOTIFY_XPUI_DIR;
+export function detectSpotifyAppsDir() {
+  if (process.env.SPOTIFY_APPS_DIR && fs.existsSync(process.env.SPOTIFY_APPS_DIR)) {
+    return process.env.SPOTIFY_APPS_DIR;
+  }
+  if (process.env.SPOTIFY_XPUI_DIR) {
+    const parent = path.dirname(process.env.SPOTIFY_XPUI_DIR);
+    if (fs.existsSync(parent)) return parent;
   }
 
   const candidates = [];
   if (process.platform === 'win32') {
     const appData = process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming');
-    candidates.push(path.join(appData, 'Spotify', 'Apps', 'xpui'));
+    candidates.push(path.join(appData, 'Spotify', 'Apps'));
     const localAppData = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
-    candidates.push(path.join(localAppData, 'Spotify', 'Apps', 'xpui'));
+    candidates.push(path.join(localAppData, 'Spotify', 'Apps'));
   } else if (process.platform === 'darwin') {
-    candidates.push('/Applications/Spotify.app/Contents/Resources/Apps/xpui');
-    candidates.push(path.join(os.homedir(), 'Applications', 'Spotify.app', 'Contents', 'Resources', 'Apps', 'xpui'));
+    candidates.push('/Applications/Spotify.app/Contents/Resources/Apps');
+    candidates.push(path.join(os.homedir(), 'Applications', 'Spotify.app', 'Contents', 'Resources', 'Apps'));
   } else {
-    candidates.push('/usr/share/spotify/Apps/xpui');
-    candidates.push('/opt/spotify/Apps/xpui');
-    candidates.push(path.join(os.homedir(), '.local', 'share', 'spotify', 'Apps', 'xpui'));
+    candidates.push('/usr/share/spotify/Apps');
+    candidates.push('/opt/spotify/Apps');
+    candidates.push(path.join(os.homedir(), '.local', 'share', 'spotify', 'Apps'));
+    candidates.push(
+      '/var/lib/flatpak/app/com.spotify.Client/x86_64/stable/active/files/extra/share/spotify/Apps'
+    );
+    candidates.push('/snap/spotify/current/usr/share/spotify/Apps');
   }
 
   for (const dir of candidates) {
     if (fs.existsSync(dir)) return dir;
+  }
+  return null;
+}
+
+export function detectSpotifyXpuiDir() {
+  if (process.env.SPOTIFY_XPUI_DIR && fs.existsSync(process.env.SPOTIFY_XPUI_DIR)) {
+    return process.env.SPOTIFY_XPUI_DIR;
+  }
+  const appsDir = detectSpotifyAppsDir();
+  if (appsDir) {
+    const xpuiDir = path.join(appsDir, 'xpui');
+    if (fs.existsSync(xpuiDir)) return xpuiDir;
   }
   return null;
 }

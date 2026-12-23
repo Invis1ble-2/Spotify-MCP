@@ -1,8 +1,8 @@
 import crypto from 'node:crypto';
 import http from 'node:http';
 import { WebSocketServer } from 'ws';
-import { DEFAULT_HOST, DEFAULT_PORT } from './config.mjs';
-import { loadGraphQLHashes } from './hash-loader.mjs';
+import { COMPAT_CACHE_FILE, DEFAULT_HOST, DEFAULT_PORT } from './config.mjs';
+import { mergeRuntimeCompatReport, scanSpotifyBundles } from './bundle-scanner.mjs';
 
 const ALLOWED_ORIGINS = new Set([
   'https://xpui.app.spotify.com',
@@ -39,7 +39,12 @@ export class SpicetifyBridge {
     this.requireWsToken =
       options.requireWsToken ?? process.env.SPICETIFY_MCP_REQUIRE_TOKEN === '1';
     this.requestTimeoutMs = options.requestTimeoutMs || 15000;
-    this.graphqlHashes = options.graphqlHashes || loadGraphQLHashes();
+    this.compatCacheFile = options.compatCacheFile !== undefined ? options.compatCacheFile : COMPAT_CACHE_FILE;
+
+    const shouldScan = options.graphqlHashes === undefined || options.metadataKinds === undefined;
+    const scanned = shouldScan ? scanSpotifyBundles({ cacheFile: this.compatCacheFile }) : null;
+    this.graphqlHashes = options.graphqlHashes ?? scanned.graphqlHashes;
+    this.metadataKinds = options.metadataKinds ?? scanned.metadataKinds;
 
     this.mode = 'stopped'; // 'primary' | 'relay' | 'stopped'
     this.httpServer = null;
@@ -182,6 +187,7 @@ export class SpicetifyBridge {
       connected: this.isConnected,
       spotify: this.clientMeta,
       graphqlHashesLoaded: Object.keys(this.graphqlHashes),
+      metadataKindsLoaded: Object.keys(this.metadataKinds || {}),
     };
   }
 
@@ -207,8 +213,8 @@ export class SpicetifyBridge {
 
     if (!this.isConnected) {
       throw new Error(
-        `Spotify desktop client is not connected to Spicetify MCP Bridge (ws://${this.host}:${this.port}). ` +
-          'Please open Spotify Desktop and ensure the spicetify-mcp.js extension is installed.'
+        `Spotify desktop client is not connected to Spotify MCP Bridge (ws://${this.host}:${this.port}). ` +
+          'Please open Spotify Desktop and ensure the bridge is installed (`node cli.mjs install`).'
       );
     }
 
@@ -265,6 +271,26 @@ export class SpicetifyBridge {
         return;
       }
 
+      if (msg.type === 'compat_report' && msg.report && typeof msg.report === 'object') {
+        try {
+          if (this.compatCacheFile) {
+            const cached = mergeRuntimeCompatReport(msg.report, this.compatCacheFile);
+            this.graphqlHashes = { ...cached.graphqlHashes, ...this.graphqlHashes };
+            this.metadataKinds = { ...this.metadataKinds, ...cached.metadataKinds };
+          } else {
+            if (msg.report.graphqlHashes) {
+              this.graphqlHashes = { ...msg.report.graphqlHashes, ...this.graphqlHashes };
+            }
+            if (msg.report.metadataKinds) {
+              this.metadataKinds = { ...this.metadataKinds, ...msg.report.metadataKinds };
+            }
+          }
+        } catch {
+          // non-fatal compat cache error
+        }
+        return;
+      }
+
       if (msg.type === 'response' && msg.id != null) {
         const entry = this.pending.get(String(msg.id));
         if (!entry) return;
@@ -292,12 +318,13 @@ export class SpicetifyBridge {
       }
     });
 
-    // Push auto-discovered GraphQL hashes so search works even before user opens Search tab
+    // Push auto-discovered GraphQL hashes + MetadataExtensions enum IDs
     try {
       ws.send(
         JSON.stringify({
           type: 'welcome',
           graphqlHashes: this.graphqlHashes,
+          metadataKinds: this.metadataKinds,
           serverPid: process.pid,
         })
       );
@@ -388,3 +415,5 @@ export class SpicetifyBridge {
     return json;
   }
 }
+
+export const SpotifyBridge = SpicetifyBridge;

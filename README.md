@@ -4,7 +4,7 @@
 
 # Spotify MCP
 
-Lightweight MCP server bridging AI agents (Antigravity, Codex, Cursor, Claude Desktop) directly to Spotify Desktop (currently powered by Spicetify internal APIs) — **no Spotify Developer App, no OAuth, and no public Web API rate-limit walls**.
+Lightweight **standalone** MCP server bridging AI agents (Antigravity, Codex, Cursor, Claude Desktop) directly to official **Spotify Desktop** — **zero Spicetify dependency, no Spotify Developer App, no OAuth, and no public Web API rate-limit walls** (and coexists seamlessly if you already use Spicetify for themes).
 
 ## Architecture
 
@@ -13,45 +13,46 @@ AI Agent (Antigravity / Codex / Cursor / Claude Desktop)
   ↕ MCP (stdio)
 Local Bridge Server (Node.js ESM, 2 deps: @modelcontextprotocol/sdk + ws)
   ↕ ws://127.0.0.1:29487 (local random token + Origin allowlist)
-Desktop Bridge Extension (extension/spicetify-mcp.js, single file, zero deps; Spicetify-backed)
-  ↕
-Spotify Desktop Internal APIs (Player, Queue, RootlistAPI, PlaylistAPI, PlaylistMixingAPI, EqualizerAPI, SettingsAPI, MetadataExtensions, GraphQL)
+Standalone Desktop Bridge (extension/spotify-mcp-bridge.js, single file, zero deps)
+  ↕ 1-line <script> tag in Apps/xpui/index.html (0 bytes modified in Spotify JS bundles)
+Spotify Desktop Internal APIs (React Fiber PlatformContext + Rspack runtime discovery:
+  PlayerAPI, PlaybackAPI, PlaylistAPI, RootlistAPI, PlaylistMixingAPI, EqualizerAPI,
+  SingAlongAPI, SettingsAPI, MetadataExtensions, Platform.GraphQLLoader)
 ```
 
-- **Zero-build & ultra-lightweight**: Plain Node.js ESM server + single-file zero-dependency desktop extension.
+- **Zero-Spicetify & zero-regex patching (v0.6)**: Pure-Node ZIP extractor backs up `Apps/xpui.spa`, unpacks `Apps/xpui/`, and inserts **one single marked `<script>` line** into `index.html` — touching zero bytes of Spotify's JS bundles or V8 snapshot. Discovers Spotify's `Platform` (100+ internal services), `Cosmos`, `GraphQLLoader`, and `MetadataExtensions` enums natively via React Fiber + Rspack introspection. If Spicetify is already installed for themes, `install` automatically runs in **coexist mode** without invoking `spicetify`.
+- **Self-healing across Spotify updates**:
+  1. **Startup auto-heal**: detects when a Spotify auto-update overwrites `xpui.spa` / `index.html` and re-injects automatically (`node cli.mjs repair` for manual recovery).
+  2. **Dynamic `bundle-scanner` + compat cache**: scans `Apps/xpui/*.js` for all 17 persisted GraphQL hashes (with V2 alias fallback) and merges live V8-snapshot-discovered hashes + `MetadataExtensions` enum IDs into `~/.spicetify-mcp/compat-cache.json`.
+  3. **Thin runtime adapter fallback ladders**: `react_fiber` → `rspack_context`, `Platform.GraphQLLoader` → direct Pathfinder v2 `fetch`, `PlaybackService.duck` → 50Hz S-curve ducking.
+  4. **Live contract audit (`node cli.mjs doctor --deep`)**: 2-second read-only probe verifying Platform discovery, Cosmos/Auth, 17/17 GraphQL queries, 9/9 `MetadataExtensions` enums, 15 core/DJ services, and live smoke fetches.
 - **Zero-Invasion 24/7 Local Listening History (`get_listening_history`)**: Silently logs qualified plays & early skips inside Spotify Desktop (IndexedDB) even when no AI agent is open, lazily caches per-track genres & descriptors via internal `MetadataExtensions (TRACK_DESCRIPTOR)`, and mirrors into a client-agnostic JSON backup (`~/.spicetify-mcp/listening-history.json`, readable even offline) — returning compact deduplicated play counts (`24h / 3d / 7d / 14d / 30d / all`) and per-day genre/track profiles.
-- **Living Radio & Native AI DJ Engine (v0.5)**: Combines Spotify's internal 50Hz 3-band waveforms (`lows`/`mids`/`highs`), downbeat grids, Camelot keys, `audio-analysis` pitch/timbre vectors, millisecond-synced lyrics, **acoustic vocal activity (`MetadataExtensions 218`)**, and **crowd-mined golden transition points (`247`)** with Spotify's native C++ dual-deck `PlaylistMixingAPI`, pluggable **AI DJ voiceover (`dj_voiceover`)** with smooth 50Hz S-curve ducking + in-Spotify **Stop** pill, **zero-dependency PNG 3-band waveform rendering** (`render_dj_waveform`), **Spinback & Vinyl Stop CDJ jogwheel FX**, **SingAlong vocal stems**, Private Session auditions, and a live 6-band EQ console.
+- **Living Radio & Native AI DJ Engine**: Combines Spotify's internal 50Hz 3-band waveforms (`lows`/`mids`/`highs`), downbeat grids, Camelot keys, `audio-analysis` pitch/timbre vectors, millisecond-synced lyrics, **acoustic vocal activity (`VOCAL_ACTIVITY`)**, and **crowd-mined golden transition points (`COMMON_TRANSITION_POINT`)** with Spotify's native C++ dual-deck `PlaylistMixingAPI`, pluggable **AI DJ voiceover (`dj_voiceover`)** with smooth 50Hz S-curve ducking + in-Spotify **Stop** pill, **zero-dependency PNG 3-band waveform rendering** (`render_dj_waveform`), **Spinback & Vinyl Stop CDJ jogwheel FX**, **SingAlong vocal stems**, Private Session auditions, and a live 6-band EQ console.
 - **Full Desktop Control & Zero-Rate-Limit Discovery**: Native internal recommendations (`track_radio`, `playlist`, `similar_tracks`, `similar_albums`, `artist_related`), GraphQL track credits / artist discography / album tracklists, user top content & listening history (plus light-reference `daylist` & `discover_weekly`), native AI `PromptedPlaylists`, full queue & in-place playlist reordering, local files, Spotify Connect multi-device switching, WASAPI Exclusive Mode audio outputs, and Spotify Jam.
 - **Multi-agent ready**: Multiple MCP clients can run simultaneously; the first process owns `ws://127.0.0.1:<port>` and additional instances automatically relay over local `http://127.0.0.1:<port>/rpc`.
-- **In-app status & port UI**: Click **Spotify MCP** in the Spotify profile menu to inspect live connection status, view `Connect IP` / `Port`, copy the WebSocket endpoint, or customize the port.
-- **Self-healing GraphQL**: Automatically extracts all 17 current persisted query `sha256Hash` values directly from local Spotify `xpui/*.js` bundles at startup and syncs them across relay clients.
+- **Zero-dependency in-app UI**: Pure-DOM status modal (showing Standalone/Coexist runtime strategy, `Connect IP` / `Port`, copy endpoint, reconnect) accessible via the unobtrusive topbar status button (standalone), Spotify profile menu (coexist), or `Ctrl+Shift+M` anywhere.
 
 ## Quick Start
 
-### Option 1: One-command CLI install (recommended)
+### One-command standalone install (no Spicetify required)
 
 ```bash
-git clone https://github.com/Invis1ble-2/Spicetify-MCP.git
-cd Spicetify-MCP
+git clone https://github.com/Invis1ble-2/Spotify-MCP.git
+cd Spotify-MCP
 npm install
-node cli.mjs install   # Installs spicetify-mcp.js (with local token) & runs spicetify apply
-node cli.mjs doctor    # Checks setup & live Spotify Desktop connection
+node cli.mjs install         # Direct 1-line xpui/index.html injection (standalone or coexist)
+# Restart Spotify Desktop, then verify all 15 contracts live:
+node cli.mjs doctor --deep
 ```
-
-### Option 2: Spicetify Marketplace install
-
-1. Install **Spicetify MCP** directly from the **Extensions** tab in Spicetify Marketplace.
-2. Clone this repo and run `npm install` (no need to copy tokens — Marketplace connections are authenticated via Spotify Desktop's browser-enforced `Origin`).
-3. Add the MCP server entry below to your AI client.
 
 ### MCP Client Config (Antigravity / Cursor / Claude Desktop)
 
 ```json
 {
   "mcpServers": {
-    "spicetify-mcp": {
+    "spotify": {
       "command": "node",
-      "args": ["/absolute/path/to/Spicetify-MCP/server/index.mjs"]
+      "args": ["/absolute/path/to/Spotify-MCP/server/index.mjs"]
     }
   }
 }
@@ -60,9 +61,9 @@ node cli.mjs doctor    # Checks setup & live Spotify Desktop connection
 ### Codex (`~/.codex/config.toml`)
 
 ```toml
-[mcp_servers.spicetify-mcp]
+[mcp_servers.spotify]
 command = "node"
-args = ["/absolute/path/to/Spicetify-MCP/server/index.mjs"]
+args = ["/absolute/path/to/Spotify-MCP/server/index.mjs"]
 ```
 
 ## Available Tools (31) + Resource (1)
@@ -96,11 +97,11 @@ args = ["/absolute/path/to/Spicetify-MCP/server/index.mjs"]
 
 ## Agent Skill Suite (`skills/`)
 
-Three modular Agent Skills are included so any AI agent uses all 30 tools effectively instead of stopping at basic playback:
+Three modular Agent Skills are included so any AI agent uses all 31 tools effectively instead of stopping at basic playback:
 
-- **[`skills/spotify-mcp-skill/`](./skills/spotify-mcp-skill/SKILL.md)** *(Master Hub)* — Complete 30-tool map, concrete multi-tool scenarios, and routing guide into the specialist skills.
+- **[`skills/spotify-mcp-skill/`](./skills/spotify-mcp-skill/SKILL.md)** *(Master Hub)* — Complete 31-tool map, concrete multi-tool scenarios, and routing guide into the specialist skills.
 - **[`skills/spotify-discovery/`](./skills/spotify-discovery/SKILL.md)** — Deep crate-digging, producer/sample/label lineage research, web/browser digging across RYM / AOTY / Pitchfork / RA / Bandcamp / NTS / WhoSampled, long-term listening history profiling, and light-reference `daylist` / `Discover Weekly` discipline.
-- **[`skills/spotify-dj/`](./skills/spotify-dj/SKILL.md)** — Living Radio programming, 3-tier adaptive transitions (natural fades, radio voiceover mood bridges, and Tuna club blends), energy waves, deliberate genre pivots, autonomous timer-driven endless radio loops, and substantive radio-host voiceover commentary.
+- **[`skills/spotify-dj/`](./skills/spotify-dj/SKILL.md)** — Living Radio programming, 3-tier adaptive transitions (natural fades, radio voiceover mood bridges, and Tuna club blends), energy waves, deliberate genre pivots, autonomous timer-driven endless radio loops, substantive radio-host voiceover commentary, and zero-maintenance mix history logging.
 
 Copy the folders under `skills/` into your agent's global skills directory to activate them across all conversations:
 - **Antigravity**: `~/.agents/skills/{spotify-mcp-skill,spotify-discovery,spotify-dj}`
@@ -109,11 +110,12 @@ Copy the folders under `skills/` into your agent's global skills directory to ac
 ## CLI Commands
 
 ```bash
-node cli.mjs install [--no-apply]   # Install extension & apply Spicetify
-node cli.mjs uninstall [--no-apply] # Remove extension & apply Spicetify
+node cli.mjs install [--force]      # Patch Spotify Desktop xpui/index.html directly (zero Spicetify required)
+node cli.mjs uninstall              # Restore factory xpui.spa (standalone) or cleanly remove injection (coexist)
+node cli.mjs repair [--force]       # Re-apply injection after a Spotify Desktop auto-update
+node cli.mjs doctor [--deep]        # Check patch status, bundle hashes, TTS config & live 15-point contract audit
 node cli.mjs set-port <1024-65535>  # Change local bridge port
 node cli.mjs set-tts --url <url> --voice <v> --model <m> [--key <k>]  # Configure pluggable OpenAI-compatible TTS endpoint
-node cli.mjs doctor                 # Diagnose setup, TTS config & live Spotify connection
 node cli.mjs config                 # Print MCP client JSON snippet
 ```
 
@@ -122,4 +124,4 @@ node cli.mjs config                 # Print MCP client JSON snippet
 - Binds strictly to `127.0.0.1`.
 - Enforces `Origin` allowlisting (`https://xpui.app.spotify.com` / `spotify:`) on WebSocket upgrades to block cross-site WebSocket hijacking (CSWSH) from any browser tab.
 - Generates a per-machine random token in `~/.spicetify-mcp/config.json` (`0600`) that protects local `/rpc` and `/health` endpoints automatically across multi-agent instances.
-- Installing via `node cli.mjs install` also injects the local token into the extension automatically; direct Marketplace installs connect seamlessly via Spotify's enforced `Origin`. Set `SPICETIFY_MCP_REQUIRE_TOKEN=1` to strictly require a token on WebSocket upgrades as well.
+- Installing via `node cli.mjs install` injects the local token directly into `Apps/xpui/spotify-mcp-bridge.js`. Set `SPICETIFY_MCP_REQUIRE_TOKEN=1` to strictly require a token on WebSocket upgrades as well.

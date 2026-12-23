@@ -491,3 +491,56 @@ test('MCP Server exposes all 31 tools + 1 resource and handles calls cleanly', a
     await bridge.stop();
   }
 });
+
+test('Bridge welcome pushes metadataKinds and persists compat_report from standalone bridge', async () => {
+  const token = 'compat-test-token-1234567890';
+  const tmpCache = path.join(os.tmpdir(), `spotify-mcp-compat-bridge-${Date.now()}.json`);
+  const bridge = new SpicetifyBridge({
+    port: 0,
+    token,
+    graphqlHashes: {},
+    metadataKinds: { TRACK_DESCRIPTOR: 6, VOCAL_ACTIVITY: 218 },
+    compatCacheFile: tmpCache,
+  });
+  const status = await bridge.start();
+
+  try {
+    const ws = new WebSocket(`ws://127.0.0.1:${status.port}/?token=${token}`, {
+      headers: { Origin: 'https://xpui.app.spotify.com' },
+    });
+    const welcome = await new Promise((resolve, reject) => {
+      ws.on('message', (raw) => {
+        const msg = JSON.parse(raw.toString('utf8'));
+        if (msg.type === 'welcome') resolve(msg);
+      });
+      ws.on('error', reject);
+    });
+
+    assert.equal(welcome.metadataKinds.TRACK_DESCRIPTOR, 6);
+    assert.equal(welcome.metadataKinds.VOCAL_ACTIVITY, 218);
+
+    const sampleHash = 'f'.repeat(64);
+    ws.send(
+      JSON.stringify({
+        type: 'compat_report',
+        report: {
+          spotifyVersion: '1.3.12',
+          graphqlHashes: { getTrack: { name: 'getTrack', operation: 'query', sha256Hash: sampleHash } },
+          metadataKinds: { AUDIO_ATTRIBUTES_V2: 222 },
+        },
+      })
+    );
+
+    await new Promise((r) => setTimeout(r, 100));
+    assert.equal(bridge.graphqlHashes.getTrack?.sha256Hash, sampleHash);
+    assert.equal(bridge.metadataKinds.AUDIO_ATTRIBUTES_V2, 222);
+
+    const savedRaw = JSON.parse(await fs.readFile(tmpCache, 'utf8'));
+    assert.equal(savedRaw.spotifyVersion, '1.3.12');
+    assert.equal(savedRaw.graphqlHashes.getTrack.sha256Hash, sampleHash);
+    ws.close();
+  } finally {
+    await bridge.stop();
+    await fs.unlink(tmpCache).catch(() => {});
+  }
+});

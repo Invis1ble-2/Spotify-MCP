@@ -10,7 +10,7 @@ description: >-
 
 # Spotify MCP — Master Skill Hub
 
-**Spotify MCP** gives AI agents direct, zero-rate-limit control over Spotify Desktop (currently powered by Spicetify internal APIs, with client-agnostic local listening & mix history backups under `~/.spicetify-mcp/`).
+**Spotify MCP** gives AI agents direct, zero-rate-limit control over official Spotify Desktop via a **standalone zero-Spicetify bridge** (native React Fiber + Rspack runtime discovery, startup update self-healing, `node cli.mjs doctor --deep` contract probe, and client-agnostic local listening & mix history backups under `~/.spicetify-mcp/`).
 
 Most agents underuse this plugin by stopping at `play_uri`, `search`, and `set_playlist_mix`. Use this hub to unlock the **entire 31-tool surface** and load the right specialist skill for the job.
 
