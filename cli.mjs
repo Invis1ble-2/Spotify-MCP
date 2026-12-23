@@ -12,6 +12,7 @@ import {
   saveTtsConfig,
 } from './server/config.mjs';
 import { loadSearchGraphQLHashes } from './server/hash-loader.mjs';
+import { HISTORY_FILE, loadHistoryStore } from './server/history-store.mjs';
 import { maskTtsConfigForDisplay, resolveTtsConfig } from './server/tts-client.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -48,13 +49,13 @@ function install(flags) {
 
   const dest = path.join(extDir, EXT_NAME);
   fs.writeFileSync(dest, rendered, 'utf8');
-  console.log(`[spicetify-mcp] Wrote extension to: ${dest}`);
-  console.log(`[spicetify-mcp] Local bridge config: ${config.configFile} (ws://${config.host}:${config.port})`);
+  console.log(`[spotify-mcp] Wrote extension to: ${dest}`);
+  console.log(`[spotify-mcp] Local bridge config: ${config.configFile} (ws://${config.host}:${config.port})`);
 
   if (!flags.has('--no-apply')) {
-    console.log('[spicetify-mcp] Registering extension with Spicetify...');
+    console.log('[spotify-mcp] Registering extension with Spicetify...');
     runSpicetify(['config', 'extensions', EXT_NAME]);
-    console.log('[spicetify-mcp] Applying Spicetify...');
+    console.log('[spotify-mcp] Applying Spicetify...');
     runSpicetify(['apply']);
   }
 
@@ -70,15 +71,15 @@ function uninstall(flags) {
       runSpicetify(['config', 'extensions', `${EXT_NAME}-`]);
       runSpicetify(['apply']);
     } catch (err) {
-      console.warn('[spicetify-mcp] Warning running spicetify uninstall:', err.message);
+      console.warn('[spotify-mcp] Warning running spicetify uninstall:', err.message);
     }
   }
 
   if (fs.existsSync(dest)) {
     fs.unlinkSync(dest);
-    console.log(`[spicetify-mcp] Removed ${dest}`);
+    console.log(`[spotify-mcp] Removed ${dest}`);
   } else {
-    console.log(`[spicetify-mcp] Extension not found at ${dest}`);
+    console.log(`[spotify-mcp] Extension not found at ${dest}`);
   }
 }
 
@@ -89,9 +90,11 @@ async function doctor() {
   const xpuiDir = detectSpotifyXpuiDir();
   const hashes = loadSearchGraphQLHashes(xpuiDir);
 
-  console.log('=== Spicetify MCP Doctor ===');
+  console.log('=== Spotify MCP Doctor ===');
   console.log(`Node.js          : ${process.version}`);
   console.log(`Config file      : ${config.configFile}`);
+  const histStore = loadHistoryStore(HISTORY_FILE);
+  console.log(`History backup   : ${HISTORY_FILE} (${histStore.events.length} events)`);
   console.log(`Bridge endpoint  : ws://${config.host}:${config.port}`);
   console.log(`Spotify XPUI dir : ${xpuiDir || 'NOT FOUND'}`);
   console.log(`Search GQL hashes: ${Object.keys(hashes).length} (${Object.keys(hashes).join(', ') || 'none'})`);
@@ -158,13 +161,13 @@ if (cmd === 'install') {
 } else if (cmd === 'set-port') {
   const portArg = args[1];
   const updated = savePort(portArg);
-  console.log(`[spicetify-mcp] Updated bridge port to ${updated.port} in ${updated.configFile}`);
-  console.log('[spicetify-mcp] Restart your MCP client (and run `node cli.mjs install` if updating the default extension port).');
+  console.log(`[spotify-mcp] Updated bridge port to ${updated.port} in ${updated.configFile}`);
+  console.log('[spotify-mcp] Restart your MCP client (and run `node cli.mjs install` if updating the default extension port).');
 } else if (cmd === 'set-tts') {
   const rawArgs = args.slice(1);
   if (rawArgs.includes('--clear')) {
     const updated = saveTtsConfig({ clear: true });
-    console.log(`[spicetify-mcp] Cleared saved TTS configuration in ${updated.configFile}`);
+    console.log(`[spotify-mcp] Cleared saved TTS configuration in ${updated.configFile}`);
   } else {
     const patch = {};
     const flagMap = {
@@ -185,7 +188,7 @@ if (cmd === 'install') {
     }
     if (Object.keys(patch).length === 0) {
       const current = maskTtsConfigForDisplay(resolveTtsConfig());
-      console.log('[spicetify-mcp] Current TTS configuration:\n' + JSON.stringify(current, null, 2));
+      console.log('[spotify-mcp] Current TTS configuration:\n' + JSON.stringify(current, null, 2));
       console.log(
         '\nUsage: node cli.mjs set-tts --url <http://127.0.0.1:8880> [--model <name>] [--voice <name>] [--key <api_key>] [--format mp3|wav] [--speed 1.0]\n' +
           '       node cli.mjs set-tts --clear'
@@ -193,18 +196,18 @@ if (cmd === 'install') {
     } else {
       const updated = saveTtsConfig(patch);
       const display = maskTtsConfigForDisplay(resolveTtsConfig({}, updated.tts));
-      console.log(`[spicetify-mcp] Updated TTS config in ${updated.configFile}:\n` + JSON.stringify(display, null, 2));
+      console.log(`[spotify-mcp] Updated TTS config in ${updated.configFile}:\n` + JSON.stringify(display, null, 2));
     }
   }
 } else {
-  console.log(`Usage: node cli.mjs <command>
+  console.log(`Spotify MCP CLI — Usage: node cli.mjs <command>
 
 Commands:
-  install [--no-apply]    Install spicetify-mcp.js into Spicetify and apply
-  uninstall [--no-apply]  Remove spicetify-mcp.js from Spicetify and apply
+  install [--no-apply]    Install the desktop bridge extension into Spicetify and apply
+  uninstall [--no-apply]  Remove the desktop bridge extension from Spicetify and apply
   set-port <1024-65535>   Update local bridge port in ~/.spicetify-mcp/config.json
-  set-tts [options]       Configure pluggable OpenAI-compatible TTS endpoint (--url/--model/--voice/--key/--format/--clear)
-  doctor                  Check local setup, GraphQL hashes, TTS endpoint, and live Spotify connection
+  set-tts [options]       Configure pluggable OpenAI-compatible TTS endpoint (--url/--model/--voice/--key/--format/--speed/--clear)
+  doctor                  Check local setup, history backup, GraphQL hashes, TTS endpoint, and live Spotify connection
   config                  Print MCP client JSON config snippet
 `);
 }

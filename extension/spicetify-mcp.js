@@ -1,5 +1,5 @@
-// Spicetify MCP Bridge Extension
-// Connects Spotify Desktop internal APIs to the local Spicetify MCP Server over ws://127.0.0.1.
+// Spotify MCP Desktop Bridge Extension (Spicetify-backed)
+// Connects Spotify Desktop internal APIs to the local Spotify MCP Server over ws://127.0.0.1.
 // Installed & configured automatically via `node cli.mjs install`.
 
 (async function SpicetifyMCPBridge() {
@@ -1946,7 +1946,84 @@
         return { ok: true, mode, friends };
       }
 
+      if (mode === 'daylist') {
+        const daylistUri = 'spotify:playlist:37i9dQZF1EP6YuccBxUcC1';
+        const pl = await handlers.get_playlist_tracks({ playlistUri: daylistUri, offset: 0, limit: clampedLimit });
+        const rawDesc = String(pl?.playlist?.description || '');
+        const moodTags = [];
+        const tagRe = /<a\b[^>]*>([^<]+)<\/a>/gi;
+        let m;
+        while ((m = tagRe.exec(rawDesc)) !== null) {
+          const tag = m[1].trim();
+          if (tag && !moodTags.includes(tag)) moodTags.push(tag);
+        }
+        const description = rawDesc.replace(/<[^>]+>/g, '').trim() || null;
+        return {
+          ok: true,
+          mode,
+          uri: daylistUri,
+          title: pl?.playlist?.name || 'daylist',
+          moodTags,
+          description,
+          total: pl?.total ?? (pl?.items || []).length,
+          tracks: (pl?.items || []).map((t) => ({
+            uri: t.uri || null,
+            name: t.name || null,
+            artists: t.artists || [],
+            album: t.album || null,
+            durationMs: t.durationMs ?? null,
+          })),
+          usageHint:
+            'Light reference only: use title and moodTags primarily as a live time-of-day vibe readout; avoid copying many tracks directly because daylist frequently repeats familiar songs.',
+        };
+      }
+
+      if (mode === 'discover_weekly') {
+        const foundRes = await handlers.search({ query: 'Discover Weekly', type: 'playlist', limit: 10 });
+        const candidates = foundRes?.playlists?.items || [];
+        const match =
+          candidates.find((p) => typeof p?.uri === 'string' && p.uri.startsWith('spotify:playlist:37i9dQZEVXc')) ||
+          candidates.find(
+            (p) =>
+              String(p?.owner || '').toLowerCase() === 'spotify' &&
+              /discover weekly|每周新发现/i.test(String(p?.name || ''))
+          );
+        if (!match?.uri) {
+          throw new Error('Could not locate the personalized Discover Weekly playlist for this account.');
+        }
+        const pl = await handlers.get_playlist_tracks({ playlistUri: match.uri, offset: 0, limit: clampedLimit });
+        const description = String(pl?.playlist?.description || '').replace(/<[^>]+>/g, '').trim() || null;
+        return {
+          ok: true,
+          mode,
+          uri: match.uri,
+          title: pl?.playlist?.name || match.name || 'Discover Weekly',
+          description,
+          total: pl?.total ?? (pl?.items || []).length,
+          tracks: (pl?.items || []).map((t) => ({
+            uri: t.uri || null,
+            name: t.name || null,
+            artists: t.artists || [],
+            album: t.album || null,
+            durationMs: t.durationMs ?? null,
+          })),
+          usageHint:
+            'Light reference only: Discover Weekly skews very niche; borrow at most 1–2 standout tracks or artist leads rather than relying heavily on it.',
+        };
+      }
+
       throw new Error(`Unsupported get_user_taste mode: ${mode}`);
+    },
+
+    async get_listening_history({ action = 'export_events', sinceTs = 0, clear = false, enrichLimit = 15 } = {}) {
+      if (action === 'clear' || clear === true) {
+        await clearLocalListeningHistory();
+        return { ok: true, cleared: true };
+      }
+      return await exportLocalListeningHistory({
+        sinceTs: Number(sinceTs) || 0,
+        enrichLimit: Math.max(0, Math.min(50, Number(enrichLimit) || 15)),
+      });
     },
 
     async prompted_playlist({
@@ -2434,7 +2511,659 @@
   };
 
   // =========================================================
-  // AI DJ Voiceover Engine (Native C++ Ducking + Web Audio Radio FX + Interlude Scheduler)
+  // Zero-Invasion 24/7 Local Listening History Recorder (IndexedDB)
+  // =========================================================
+
+  const HISTORY_DB_NAME = 'spotify_mcp_history_v1';
+  const HISTORY_DB_VERSION = 1;
+  const HISTORY_RETENTION_MS = 90 * 24 * 60 * 60 * 1000;
+  const GENRE_CACHE_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+
+  let historyDbPromise = null;
+  let memoryHistoryEvents = [];
+  const memoryArtistGenres = new Map();
+  let currentHistorySession = null;
+  let historyRecorderActive = false;
+  let historySeeded = false;
+  const genreEnrichQueue = [];
+  const genreEnrichQueuedSet = new Set();
+  let genreEnrichRunning = false;
+
+  function toLocalDateKey(ts) {
+    const d = new Date(Number(ts) || Date.now());
+    const y = d.getFullYear();
+    const m = String(d.getMonth() + 1).padStart(2, '0');
+    const day = String(d.getDate()).padStart(2, '0');
+    return `${y}-${m}-${day}`;
+  }
+
+  function openHistoryDb() {
+    if (historyDbPromise) return historyDbPromise;
+    if (typeof indexedDB === 'undefined') return Promise.resolve(null);
+    historyDbPromise = new Promise((resolve) => {
+      try {
+        const req = indexedDB.open(HISTORY_DB_NAME, HISTORY_DB_VERSION);
+        req.onupgradeneeded = () => {
+          const db = req.result;
+          if (!db.objectStoreNames.contains('events')) {
+            const evStore = db.createObjectStore('events', { keyPath: 'id' });
+            evStore.createIndex('ts', 'ts', { unique: false });
+          }
+          if (!db.objectStoreNames.contains('artist_genres')) {
+            db.createObjectStore('artist_genres', { keyPath: 'artistUri' });
+          }
+        };
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => resolve(null);
+      } catch {
+        resolve(null);
+      }
+    });
+    return historyDbPromise;
+  }
+
+  async function idbPut(storeName, value) {
+    const db = await openHistoryDb();
+    if (!db) return false;
+    return await new Promise((resolve) => {
+      try {
+        const tx = db.transaction(storeName, 'readwrite');
+        tx.objectStore(storeName).put(value);
+        tx.oncomplete = () => resolve(true);
+        tx.onerror = () => resolve(false);
+      } catch {
+        resolve(false);
+      }
+    });
+  }
+
+  async function idbGetAll(storeName) {
+    const db = await openHistoryDb();
+    if (!db) return null;
+    return await new Promise((resolve) => {
+      try {
+        const tx = db.transaction(storeName, 'readonly');
+        const req = tx.objectStore(storeName).getAll();
+        req.onsuccess = () => resolve(Array.isArray(req.result) ? req.result : []);
+        req.onerror = () => resolve(null);
+      } catch {
+        resolve(null);
+      }
+    });
+  }
+
+  async function idbDeleteKeys(storeName, keys) {
+    if (!keys?.length) return;
+    const db = await openHistoryDb();
+    if (!db) return;
+    await new Promise((resolve) => {
+      try {
+        const tx = db.transaction(storeName, 'readwrite');
+        const store = tx.objectStore(storeName);
+        for (const k of keys) store.delete(k);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => resolve();
+      } catch {
+        resolve();
+      }
+    });
+  }
+
+  async function clearLocalListeningHistory() {
+    memoryHistoryEvents = [];
+    const db = await openHistoryDb();
+    if (!db) return;
+    await new Promise((resolve) => {
+      try {
+        const tx = db.transaction('events', 'readwrite');
+        tx.objectStore('events').clear();
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => resolve();
+      } catch {
+        resolve();
+      }
+    });
+  }
+
+  function extractTrackSnapshotFromPlayer(data) {
+    const item = data?.item;
+    const uri = item?.uri || '';
+    if (!uri.startsWith('spotify:track:')) return null;
+    const meta = item?.metadata || {};
+    if (meta.is_advertisement === 'true' || meta.is_narration === 'true') return null;
+
+    let artists = [];
+    if (Array.isArray(item.artists) && item.artists.length > 0) {
+      artists = item.artists
+        .map((a) => ({ name: a?.name || null, uri: a?.uri || null }))
+        .filter((a) => a.name || a.uri);
+    } else if (meta.artist_name) {
+      artists = [{ name: meta.artist_name, uri: meta.artist_uri || null }];
+    }
+
+    const durationMs = Number(item.duration?.milliseconds ?? data?.duration ?? meta.duration ?? 0) || 0;
+    return {
+      uri,
+      name: item.name || meta.title || uri,
+      artists,
+      album: item.album?.name || meta.album_title || null,
+      durationMs,
+      contextUri: data?.context?.uri || null,
+    };
+  }
+
+  function decodeTrackDescriptorProto(raw) {
+    // Handles pre-decoded JS objects, google.protobuf.Any { value }, and raw Uint8Array for ExtensionDescriptorData (kind 6)
+    if (!raw) return [];
+    if (Array.isArray(raw?.descriptors)) {
+      return raw.descriptors
+        .map((d) => ({
+          text: String(d?.text || d?.localizedTerm || '').trim().toLowerCase(),
+          weight: Number(d?.weight ?? 1),
+          types: Array.isArray(d?.types) ? d.types.map((t) => Number(t)) : [],
+        }))
+        .filter((d) => d.text);
+    }
+    if (typeof raw === 'object' && !(raw instanceof Uint8Array) && !ArrayBuffer.isView(raw) && !(raw instanceof ArrayBuffer) && raw.value) {
+      return decodeTrackDescriptorProto(raw.value);
+    }
+    let bytes = null;
+    if (raw instanceof Uint8Array) {
+      bytes = raw;
+    } else if (ArrayBuffer.isView(raw)) {
+      bytes = new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength);
+    } else if (raw instanceof ArrayBuffer) {
+      bytes = new Uint8Array(raw);
+    } else if (Array.isArray(raw)) {
+      bytes = Uint8Array.from(raw);
+    } else if (typeof raw === 'object') {
+      const keys = Object.keys(raw);
+      if (keys.length > 0 && /^\d+$/.test(keys[0])) {
+        bytes = new Uint8Array(keys.length);
+        for (const k of keys) {
+          const idx = Number(k);
+          if (idx >= 0 && idx < bytes.length) bytes[idx] = Number(raw[k]) & 0xff;
+        }
+      }
+    }
+    if (!bytes || bytes.length === 0) return [];
+
+    const td = new TextDecoder('utf-8');
+    const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const readVarint = (buf, pos, end) => {
+      let val = 0;
+      let shift = 0;
+      while (pos < end) {
+        const b = buf[pos++];
+        val += (b & 0x7f) * Math.pow(2, shift);
+        if ((b & 0x80) === 0) break;
+        shift += 7;
+        if (shift > 49) break;
+      }
+      return [val, pos];
+    };
+    const skipField = (wt, pos, end) => {
+      if (wt === 0) return readVarint(bytes, pos, end)[1];
+      if (wt === 1) return Math.min(end, pos + 8);
+      if (wt === 2) {
+        const [len, next] = readVarint(bytes, pos, end);
+        return Math.min(end, next + len);
+      }
+      if (wt === 5) return Math.min(end, pos + 4);
+      return end;
+    };
+
+    const parseOne = (start, end) => {
+      let p = start;
+      let text = '';
+      let localized = '';
+      let weight = 0;
+      const types = [];
+      while (p < end) {
+        const [tag, afterTag] = readVarint(bytes, p, end);
+        p = afterTag;
+        const fn = Math.floor(tag / 8);
+        const wt = tag & 7;
+        if (fn === 1 && wt === 2) {
+          const [len, next] = readVarint(bytes, p, end);
+          text = td.decode(bytes.subarray(next, Math.min(end, next + len))).trim().toLowerCase();
+          p = Math.min(end, next + len);
+        } else if (fn === 2 && wt === 5 && p + 4 <= end) {
+          weight = dv.getFloat32(p, true);
+          p += 4;
+        } else if (fn === 3 && wt === 0) {
+          const [v, next] = readVarint(bytes, p, end);
+          types.push(v);
+          p = next;
+        } else if (fn === 3 && wt === 2) {
+          const [len, next] = readVarint(bytes, p, end);
+          let q = next;
+          const subEnd = Math.min(end, next + len);
+          while (q < subEnd) {
+            const [v, q2] = readVarint(bytes, q, subEnd);
+            types.push(v);
+            q = q2;
+          }
+          p = subEnd;
+        } else if (fn === 5 && wt === 2) {
+          const [len, next] = readVarint(bytes, p, end);
+          localized = td.decode(bytes.subarray(next, Math.min(end, next + len))).trim().toLowerCase();
+          p = Math.min(end, next + len);
+        } else {
+          p = skipField(wt, p, end);
+        }
+      }
+      return { text: text || localized, weight, types };
+    };
+
+    const out = [];
+    let i = 0;
+    while (i < bytes.length) {
+      const [tag, afterTag] = readVarint(bytes, i, bytes.length);
+      i = afterTag;
+      const fn = Math.floor(tag / 8);
+      const wt = tag & 7;
+      if (fn === 1 && wt === 2) {
+        const [len, next] = readVarint(bytes, i, bytes.length);
+        const subEnd = Math.min(bytes.length, next + len);
+        const item = parseOne(next, subEnd);
+        if (item.text) out.push(item);
+        i = subEnd;
+      } else {
+        i = skipField(wt, i, bytes.length);
+      }
+    }
+    return out;
+  }
+
+  async function fetchTrackGenresFromSpotify(trackUri) {
+    if (!trackUri || !trackUri.startsWith('spotify:track:')) return [];
+    // Primary: Spotify Desktop native MetadataExtensions kind 6 (TRACK_DESCRIPTOR) — zero rate limits, rich GENRE/MOOD/AESTHETIC tags
+    try {
+      const mixApi = getPlaylistMixingApi();
+      const metaExt = getMetadataExtensionsApi(mixApi);
+      if (metaExt?.fetch) {
+        const ext = await fetchTrackMetadataExtensions(metaExt, trackUri, [6, 94]);
+        const descriptors = [
+          ...decodeTrackDescriptorProto(ext[6]),
+          ...decodeTrackDescriptorProto(ext[94]),
+        ];
+        if (descriptors.length > 0) {
+          descriptors.sort((a, b) => (b.weight || 0) - (a.weight || 0));
+          // Type 1 = GENRE, 7 = AESTHETIC, 16 = MUSICAL_DESCRIPTOR, 2 = MOOD
+          const genreTags = [];
+          for (const d of descriptors) {
+            if (d.types.includes(1) && !genreTags.includes(d.text)) {
+              genreTags.push(d.text);
+              if (genreTags.length >= 4) break;
+            }
+          }
+          if (genreTags.length > 0) return genreTags;
+          // Fallback to aesthetic / musical descriptor / mood if no explicit GENRE type present
+          const fallbackTags = [];
+          for (const d of descriptors) {
+            if ((d.types.includes(7) || d.types.includes(16) || d.types.includes(2) || d.types.length === 0) && !fallbackTags.includes(d.text)) {
+              fallbackTags.push(d.text);
+              if (fallbackTags.length >= 3) break;
+            }
+          }
+          if (fallbackTags.length > 0) return fallbackTags;
+        }
+      }
+    } catch {
+      // fall through
+    }
+    return [];
+  }
+
+  function scheduleTrackGenreEnrichment(trackUris = []) {
+    for (const uri of trackUris) {
+      if (!uri || !uri.startsWith('spotify:track:')) continue;
+      const mem = memoryArtistGenres.get(uri);
+      if (mem && Date.now() - mem.fetchedAt < GENRE_CACHE_TTL_MS) continue;
+      if (genreEnrichQueuedSet.has(uri)) continue;
+      genreEnrichQueuedSet.add(uri);
+      genreEnrichQueue.push(uri);
+    }
+    if (!genreEnrichRunning && genreEnrichQueue.length > 0) {
+      runTrackGenreEnrichLoop();
+    }
+  }
+
+  async function runTrackGenreEnrichLoop() {
+    if (genreEnrichRunning) return;
+    genreEnrichRunning = true;
+    try {
+      while (genreEnrichQueue.length > 0) {
+        const trackUri = genreEnrichQueue.shift();
+        genreEnrichQueuedSet.delete(trackUri);
+        const mem = memoryArtistGenres.get(trackUri);
+        if (mem && mem.v === 2 && Date.now() - mem.fetchedAt < GENRE_CACHE_TTL_MS) continue;
+        const genres = await fetchTrackGenresFromSpotify(trackUri);
+        const rec = { artistUri: trackUri, genres, fetchedAt: Date.now(), v: 2 };
+        memoryArtistGenres.set(trackUri, rec);
+        await idbPut('artist_genres', rec);
+        if (genreEnrichQueue.length > 0) await sleep(250);
+      }
+    } finally {
+      genreEnrichRunning = false;
+    }
+  }
+
+  async function persistHistoryEvent(ev) {
+    if (!ev?.id) return;
+    memoryHistoryEvents.push(ev);
+    if (memoryHistoryEvents.length > 4000) {
+      memoryHistoryEvents = memoryHistoryEvents.slice(-3000);
+    }
+    await idbPut('events', ev);
+    if (ev.uri) scheduleTrackGenreEnrichment([ev.uri]);
+  }
+
+  function commitHistorySession(session) {
+    if (!session || session.committed) return;
+    session.committed = true;
+
+    const acc = Math.max(0, Math.round(session.accumulatedMs || 0));
+    const dur = Math.max(0, Math.round(session.durationMs || 0));
+    const qualified = acc >= 30000 || (dur > 0 && acc >= dur * 0.5);
+    const skippedEarly = !qualified && acc >= 3000 && acc < Math.min(18000, dur > 0 ? dur * 0.25 : 18000);
+    if (!qualified && !skippedEarly) return;
+
+    const now = Date.now();
+    const ev = {
+      id: `${now}:${session.uri}`,
+      ts: now,
+      date: toLocalDateKey(now),
+      uri: session.uri,
+      name: session.name,
+      artists: session.artists,
+      ...(session.album ? { album: session.album } : {}),
+      durationMs: dur,
+      listenedMs: acc,
+      qualified,
+      skippedEarly,
+      ...(session.contextUri ? { contextUri: session.contextUri } : {}),
+      source: 'live',
+    };
+    persistHistoryEvent(ev).catch(() => {});
+  }
+
+  function startNewHistorySession(snap, isPlaying, progressMs = 0) {
+    if (!snap) {
+      currentHistorySession = null;
+      return;
+    }
+    currentHistorySession = {
+      ...snap,
+      startedAt: Date.now(),
+      accumulatedMs: 0,
+      lastTickAt: Date.now(),
+      lastProgressMs: Number(progressMs) || 0,
+      isPlaying: Boolean(isPlaying),
+      committed: false,
+    };
+  }
+
+  function tickHistorySession() {
+    const data = Spicetify.Player?.data;
+    const isPlaying = Boolean(Spicetify.Player?.isPlaying?.() ?? (data ? !data.isPaused : false));
+    const progressMs = Number(Spicetify.Player?.getProgress?.() ?? data?.positionAsOfTimestamp ?? 0) || 0;
+    const snap = extractTrackSnapshotFromPlayer(data);
+    const now = Date.now();
+
+    if (currentHistorySession) {
+      if (currentHistorySession.isPlaying) {
+        const delta = Math.min(7000, Math.max(0, now - currentHistorySession.lastTickAt));
+        currentHistorySession.accumulatedMs += delta;
+      }
+      currentHistorySession.lastTickAt = now;
+
+      if (!snap || snap.uri !== currentHistorySession.uri) {
+        commitHistorySession(currentHistorySession);
+        startNewHistorySession(snap, isPlaying, progressMs);
+        return;
+      }
+
+      // Detect Repeat-1 loop of the same track (progress jumps back from >72% to <12%)
+      const dur = currentHistorySession.durationMs || 0;
+      if (
+        dur > 20000 &&
+        currentHistorySession.lastProgressMs > dur * 0.72 &&
+        progressMs < Math.min(12000, dur * 0.12) &&
+        currentHistorySession.accumulatedMs >= 20000
+      ) {
+        commitHistorySession(currentHistorySession);
+        startNewHistorySession(snap, isPlaying, progressMs);
+        return;
+      }
+
+      currentHistorySession.lastProgressMs = progressMs;
+      currentHistorySession.isPlaying = isPlaying;
+    } else if (snap) {
+      startNewHistorySession(snap, isPlaying, progressMs);
+    }
+  }
+
+  async function seedHistoryFromPlayHistoryIfEmpty() {
+    if (historySeeded) return;
+    historySeeded = true;
+    try {
+      const existing = await idbGetAll('events');
+      const cachedGenres = await idbGetAll('artist_genres');
+      if (Array.isArray(cachedGenres)) {
+        for (const rec of cachedGenres) {
+          if (rec?.artistUri) memoryArtistGenres.set(rec.artistUri, rec);
+        }
+      }
+      if (Array.isArray(existing) && existing.length > 0) {
+        // Prune expired events (>90d) quietly on startup
+        const cutoff = Date.now() - HISTORY_RETENTION_MS;
+        const staleIds = existing.filter((e) => (e?.ts || 0) < cutoff).map((e) => e.id);
+        if (staleIds.length > 0) await idbDeleteKeys('events', staleIds);
+        return;
+      }
+
+      // Empty local DB -> seed once from Spotify's PlayHistoryAPI so day-1 queries have signal
+      const ph = resolvePlatformService('PlayHistoryAPI');
+      if (!ph?.getContents) return;
+      const res = await ph.getContents();
+      const items = Array.isArray(res) ? res : res?.items || [];
+      const now = Date.now();
+      const trackUrisToEnrich = [];
+      for (let i = 0; i < Math.min(50, items.length); i++) {
+        const t = items[i];
+        const uri = t?.uri;
+        if (!uri || !uri.startsWith('spotify:track:')) continue;
+        trackUrisToEnrich.push(uri);
+        const ts = now - (i + 1) * 210_000;
+        const artists = (t.artists || [])
+          .map((a) => ({ name: a?.name || null, uri: a?.uri || null }))
+          .filter((a) => a.name || a.uri);
+        const dur = Number(t.duration?.milliseconds ?? t.durationMs ?? 0) || 0;
+        await idbPut('events', {
+          id: `seed:${ts}:${uri}`,
+          ts,
+          date: toLocalDateKey(ts),
+          uri,
+          name: t.name || uri,
+          artists,
+          ...(t.album?.name ? { album: t.album.name } : {}),
+          durationMs: dur,
+          listenedMs: dur > 0 ? dur : 180000,
+          qualified: true,
+          skippedEarly: false,
+          ...(t.context?.uri ? { contextUri: t.context.uri } : {}),
+          source: 'seed_play_history',
+        });
+      }
+      scheduleTrackGenreEnrichment(Array.from(new Set(trackUrisToEnrich)).slice(0, 30));
+    } catch {
+      // non-fatal bootstrap
+    }
+  }
+
+  async function batchEnrichTrackGenresInline(trackUris = [], genreMap = new Map()) {
+    const unique = Array.from(new Set(trackUris)).filter((u) => u && u.startsWith('spotify:track:')).slice(0, 30);
+    if (unique.length === 0) return;
+    try {
+      const mixApi = getPlaylistMixingApi();
+      const metaExt = getMetadataExtensionsApi(mixApi);
+      if (!metaExt?.fetch) return;
+      const res = await metaExt.fetch(...unique.map((u) => [u, 6]));
+      const now = Date.now();
+      for (const uri of unique) {
+        const raw = res?.[uri]?.[6];
+        const descriptors = decodeTrackDescriptorProto(raw);
+        let genres = [];
+        if (descriptors.length > 0) {
+          descriptors.sort((a, b) => (b.weight || 0) - (a.weight || 0));
+          for (const d of descriptors) {
+            if (d.types.includes(1) && !genres.includes(d.text)) {
+              genres.push(d.text);
+              if (genres.length >= 4) break;
+            }
+          }
+          if (genres.length === 0) {
+            for (const d of descriptors) {
+              if (
+                (d.types.includes(7) || d.types.includes(16) || d.types.includes(2) || d.types.length === 0) &&
+                !genres.includes(d.text)
+              ) {
+                genres.push(d.text);
+                if (genres.length >= 3) break;
+              }
+            }
+          }
+        }
+        const rec = { artistUri: uri, genres, fetchedAt: now, v: 2 };
+        memoryArtistGenres.set(uri, rec);
+        genreMap.set(uri, rec);
+        idbPut('artist_genres', rec).catch(() => {});
+      }
+    } catch {
+      // fallback to background loop
+      scheduleTrackGenreEnrichment(unique);
+    }
+  }
+
+  async function exportLocalListeningHistory({ sinceTs = 0, enrichLimit = 30 } = {}) {
+    tickHistorySession();
+    const idbEvents = await idbGetAll('events');
+    const idbGenres = await idbGetAll('artist_genres');
+
+    const genreMap = new Map();
+    for (const [k, v] of memoryArtistGenres.entries()) {
+      genreMap.set(k, v);
+    }
+    if (Array.isArray(idbGenres)) {
+      for (const rec of idbGenres) {
+        if (rec?.artistUri) {
+          genreMap.set(rec.artistUri, rec);
+          memoryArtistGenres.set(rec.artistUri, rec);
+        }
+      }
+    }
+
+    const rawEvents = Array.isArray(idbEvents) ? idbEvents : memoryHistoryEvents;
+    const cutoff = Date.now() - HISTORY_RETENTION_MS;
+    const staleIds = [];
+    const uncachedTracks = [];
+    const validEvents = [];
+    let earliestTs = null;
+    let latestTs = null;
+
+    for (const ev of rawEvents) {
+      if (!ev || !ev.ts) continue;
+      if (ev.ts < cutoff) {
+        staleIds.push(ev.id);
+        continue;
+      }
+      if (earliestTs === null || ev.ts < earliestTs) earliestTs = ev.ts;
+      if (latestTs === null || ev.ts > latestTs) latestTs = ev.ts;
+      if (sinceTs > 0 && ev.ts < sinceTs) continue;
+      validEvents.push(ev);
+
+      if (ev.uri && ev.uri.startsWith('spotify:track:')) {
+        const cached = genreMap.get(ev.uri);
+        if (!cached || cached.v !== 2 || Date.now() - cached.fetchedAt >= GENRE_CACHE_TTL_MS) {
+          uncachedTracks.push(ev.uri);
+        }
+      }
+    }
+
+    // Batch-enrich up to enrichLimit uncached tracks immediately via local MetadataExtensions kind 6 (~100ms)
+    if (uncachedTracks.length > 0) {
+      const uniqueUncached = Array.from(new Set(uncachedTracks));
+      await batchEnrichTrackGenresInline(uniqueUncached.slice(0, enrichLimit), genreMap);
+      if (uniqueUncached.length > enrichLimit) {
+        scheduleTrackGenreEnrichment(uniqueUncached.slice(enrichLimit, enrichLimit + 40));
+      }
+    }
+
+    const events = validEvents.map((ev) => {
+      const genreSet = new Set(Array.isArray(ev.genres) ? ev.genres : []);
+      const cached = ev.uri ? genreMap.get(ev.uri) : null;
+      if (cached && Array.isArray(cached.genres)) {
+        for (const g of cached.genres) genreSet.add(g);
+      }
+      return {
+        ...ev,
+        ...(genreSet.size ? { genres: Array.from(genreSet) } : {}),
+      };
+    });
+
+    if (staleIds.length > 0) {
+      idbDeleteKeys('events', staleIds).catch(() => {});
+    }
+
+    return {
+      ok: true,
+      events,
+      status: {
+        recorderActive: historyRecorderActive,
+        totalEvents: rawEvents.length - staleIds.length,
+        cachedTrackGenres: Array.from(genreMap.keys()).filter((k) => k.startsWith('spotify:track:')).length,
+        earliestTs,
+        latestTs,
+        currentlyPlaying: currentHistorySession
+          ? {
+              uri: currentHistorySession.uri,
+              name: currentHistorySession.name,
+              accumulatedMs: Math.round(currentHistorySession.accumulatedMs || 0),
+              isPlaying: currentHistorySession.isPlaying,
+            }
+          : null,
+      },
+    };
+  }
+
+  function initListeningHistoryRecorder() {
+    if (historyRecorderActive) return;
+    historyRecorderActive = true;
+    try {
+      tickHistorySession();
+      Spicetify.Player?.addEventListener?.('songchange', () => tickHistorySession());
+      Spicetify.Player?.addEventListener?.('onplaypause', () => tickHistorySession());
+      setInterval(() => tickHistorySession(), 5000);
+      window.addEventListener('beforeunload', () => {
+        try {
+          tickHistorySession();
+          if (currentHistorySession) commitHistorySession(currentHistorySession);
+        } catch {
+          // ignore
+        }
+      });
+      setTimeout(() => {
+        seedHistoryFromPlayHistoryIfEmpty().catch(() => {});
+      }, 4000);
+    } catch {
+      // non-fatal
+    }
+  }
+
+  // =========================================================
+  // AI DJ Voiceover Engine (Smooth 50Hz S-Curve Ducking + Web Audio + Interlude Scheduler)
   // =========================================================
 
   let voiceoverAudioCtx = null;
@@ -3839,11 +4568,11 @@
   function updateMenuStatus(state) {
     if (!menuItem) return;
     const labels = {
-      connected: 'Spicetify MCP · Connected',
-      connecting: 'Spicetify MCP · Connecting…',
-      disconnected: 'Spicetify MCP · Offline',
+      connected: 'Spotify MCP · Connected',
+      connecting: 'Spotify MCP · Connecting…',
+      disconnected: 'Spotify MCP · Offline',
     };
-    const label = labels[state] || 'Spicetify MCP';
+    const label = labels[state] || 'Spotify MCP';
     try {
       // Spicetify.Menu.Item extends ContextMenuV2.Item whose reactive label property is `children`
       if ('children' in menuItem) {
@@ -4294,7 +5023,7 @@
   function openSettingsModal() {
     if (!Spicetify.PopupModal?.display) {
       reconnectNow();
-      Spicetify.showNotification?.('Spicetify MCP: Reconnecting…');
+      Spicetify.showNotification?.('Spotify MCP: Reconnecting…');
       return;
     }
 
@@ -4423,7 +5152,7 @@
       setCustomPort(DEFAULT_PORT);
       syncForm();
       reconnectNow();
-      Spicetify.showNotification?.(`Spicetify MCP: Port reset to ${DEFAULT_PORT}`);
+      Spicetify.showNotification?.(`Spotify MCP: Port reset to ${DEFAULT_PORT}`);
     });
 
     saveBtn.addEventListener('click', () => {
@@ -4432,11 +5161,11 @@
       setCustomPort(parsed);
       syncForm();
       reconnectNow();
-      Spicetify.showNotification?.(`Spicetify MCP: Connecting to ${DEFAULT_HOST}:${parsed}`);
+      Spicetify.showNotification?.(`Spotify MCP: Connecting to ${DEFAULT_HOST}:${parsed}`);
     });
 
     Spicetify.PopupModal.display({
-      title: 'Spicetify MCP',
+      title: 'Spotify MCP',
       content: root,
     });
   }
@@ -4445,7 +5174,7 @@
   try {
     if (Spicetify.Menu?.Item) {
       menuItem = new Spicetify.Menu.Item(
-        'Spicetify MCP · Connecting…',
+        'Spotify MCP · Connecting…',
         false,
         () => openSettingsModal(),
         MCP_ICON_SVG
@@ -4456,5 +5185,6 @@
     // non-fatal if Menu API changes
   }
 
+  initListeningHistoryRecorder();
   connect();
 })();

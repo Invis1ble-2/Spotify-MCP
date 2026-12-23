@@ -1,9 +1,11 @@
 {
-  "name": "spicetify-mcp",
-  "version": "0.3.0",
-  "description": "Lightweight MCP server bridging AI agents to Spotify Desktop via Spicetify internal APIs",
+  "name": "spotify-mcp",
+  "version": "0.5.0",
+  "description": "Lightweight MCP server for Spotify Desktop (powered by Spicetify internal APIs) — Living Radio AI DJ, voiceover, long-term listening history & crate-digging",
   "type": "module",
   "bin": {
+    "spotify-mcp": "./server/index.mjs",
+    "spotify-mcp-cli": "./cli.mjs",
     "spicetify-mcp": "./server/index.mjs",
     "spicetify-mcp-cli": "./cli.mjs"
   },

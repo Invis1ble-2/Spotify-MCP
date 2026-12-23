@@ -154,10 +154,12 @@ test('Bridge strict mode (requireWsToken) rejects Spotify origin without token',
   }
 });
 
-test('MCP Server exposes all 29 tools + 1 resource and handles calls cleanly', async () => {
+test('MCP Server exposes all 30 tools + 1 resource and handles calls cleanly', async () => {
   const token = 'mcp-test-token-1234567890';
   const bridge = new SpicetifyBridge({ port: 0, token, graphqlHashes: {} });
   const status = await bridge.start();
+  const tmpHistFile = path.join(os.tmpdir(), `spotify-mcp-bridge-hist-${Date.now()}.json`);
+  const nowTs = Date.now();
 
   const mockSpotify = new WebSocket(`ws://127.0.0.1:${status.port}/?token=${token}`, {
     headers: { Origin: 'https://xpui.app.spotify.com' },
@@ -165,6 +167,33 @@ test('MCP Server exposes all 29 tools + 1 resource and handles calls cleanly', a
   mockSpotify.on('message', (raw) => {
     const msg = JSON.parse(raw.toString('utf8'));
     if (msg.type === 'request') {
+      if (msg.method === 'get_listening_history') {
+        mockSpotify.send(
+          JSON.stringify({
+            type: 'response',
+            id: msg.id,
+            result: {
+              ok: true,
+              events: [
+                {
+                  id: `${nowTs - 60000}:spotify:track:hist1`,
+                  ts: nowTs - 60000,
+                  uri: 'spotify:track:hist1',
+                  name: 'Freelance',
+                  artists: [{ name: 'Toro y Moi', uri: 'spotify:artist:tym' }],
+                  durationMs: 225000,
+                  listenedMs: 220000,
+                  qualified: true,
+                  skippedEarly: false,
+                  genres: ['chillwave'],
+                },
+              ],
+              status: { recorderActive: true, totalEvents: 1, cachedArtists: 1 },
+            },
+          })
+        );
+        return;
+      }
       mockSpotify.send(
         JSON.stringify({
           type: 'response',
@@ -176,7 +205,7 @@ test('MCP Server exposes all 29 tools + 1 resource and handles calls cleanly', a
   });
   await new Promise((resolve) => mockSpotify.once('open', resolve));
 
-  const mcpServer = createSpicetifyMcpServer(bridge);
+  const mcpServer = createSpicetifyMcpServer(bridge, { historyFile: tmpHistFile });
   const client = new Client({ name: 'test-client', version: '0.1.0' });
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
 
@@ -195,6 +224,7 @@ test('MCP Server exposes all 29 tools + 1 resource and handles calls cleanly', a
       'dj_live_switch',
       'dj_voiceover',
       'edit_playlist',
+      'get_listening_history',
       'get_music_info',
       'get_now_playing',
       'get_playlist_tracks',
@@ -341,11 +371,41 @@ test('MCP Server exposes all 29 tools + 1 resource and handles calls cleanly', a
       await new Promise((resolve) => ttsSrv.close(resolve));
     }
 
+    // Validate get_listening_history sync + summary/daily aggregation + get_user_taste daylist/discover_weekly
+    const histRes = await client.callTool({
+      name: 'get_listening_history',
+      arguments: { window: '7d', view: 'both' },
+    });
+    assert.equal(histRes.isError, undefined);
+    const histParsed = JSON.parse(histRes.content[0].text);
+    assert.equal(histParsed.ok, true);
+    assert.equal(histParsed.summary.totals.totalPlays, 1);
+    assert.equal(histParsed.summary.tracks[0].name, 'Freelance');
+    assert.equal(histParsed.daily.length, 1);
+    assert.equal(histParsed.backupFile, tmpHistFile);
+
+    const dlRes = await client.callTool({
+      name: 'get_user_taste',
+      arguments: { mode: 'daylist', limit: 10 },
+    });
+    assert.equal(dlRes.isError, undefined);
+    const dlParsed = JSON.parse(dlRes.content[0].text);
+    assert.equal(dlParsed.params.mode, 'daylist');
+
+    const dwRes = await client.callTool({
+      name: 'get_user_taste',
+      arguments: { mode: 'discover_weekly', limit: 10 },
+    });
+    assert.equal(dwRes.isError, undefined);
+    const dwParsed = JSON.parse(dwRes.content[0].text);
+    assert.equal(dwParsed.params.mode, 'discover_weekly');
+
     // Read resource
     const resRead = await client.readResource({ uri: 'spotify://now-playing' });
     const resData = JSON.parse(resRead.contents[0].text);
     assert.equal(resData.method, 'get_now_playing');
   } finally {
+    await fs.unlink(tmpHistFile).catch(() => {});
     mockSpotify.close();
     await client.close();
     await bridge.stop();

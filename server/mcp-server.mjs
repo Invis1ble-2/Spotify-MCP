@@ -20,6 +20,14 @@ import {
   resolveStyleId,
   snapMsToBeatGrid,
 } from './dj-analyzer.mjs';
+import {
+  aggregateListeningHistory,
+  clearHistoryStore,
+  HISTORY_FILE,
+  loadHistoryStore,
+  mergeHistoryEvents,
+  saveHistoryStore,
+} from './history-store.mjs';
 import { maskTtsConfigForDisplay, resolveTtsConfig, resolveVoiceoverAudio, saveVoiceoverToFile } from './tts-client.mjs';
 import { renderTrackWaveformPng, renderTransitionWaveformPng } from './waveform-renderer.mjs';
 
@@ -47,10 +55,11 @@ function errResult(err) {
   };
 }
 
-export function createSpicetifyMcpServer(bridge) {
+export function createSpicetifyMcpServer(bridge, options = {}) {
+  const historyFilePath = options.historyFile || HISTORY_FILE;
   const server = new McpServer({
-    name: 'spicetify-mcp',
-    version: '0.3.0',
+    name: 'spotify-mcp',
+    version: '0.5.0',
   });
 
   const invoke = async (method, params = {}, timeoutMs) => {
@@ -1449,12 +1458,12 @@ export function createSpicetifyMcpServer(bridge) {
 
   server.tool(
     'get_user_taste',
-    'Inspect the user’s personal Spotify taste profile and listening activity: "top_content" (Top Artists & Top Tracks over short/medium/long term), "recent_history" (recently played tracks & contexts), "whats_new" (latest releases from followed artists), or "friend_activity" (Buddy Feed).',
+    'Inspect the user’s personal Spotify taste profile and listening activity: "top_content" (Top Artists & Top Tracks over short/medium/long term), "recent_history" (Spotify’s built-in short ~50-track history), "whats_new" (latest releases from followed artists), "friend_activity" (Buddy Feed), plus optional light-reference "daylist" (live time-of-day title + moodTags; tracks often repeat — treat as mood hint only) and "discover_weekly" (personalized weekly obscure gems — skews very niche, borrow at most 1–2 tracks as spice). For multi-day deduplicated play counts, daily genre logs, and skip signals, prefer get_listening_history.',
     {
       mode: z
-        .enum(['top_content', 'recent_history', 'whats_new', 'friend_activity'])
+        .enum(['top_content', 'recent_history', 'whats_new', 'friend_activity', 'daylist', 'discover_weekly'])
         .default('top_content')
-        .describe('Which taste/activity feed to read.'),
+        .describe('Which taste/activity feed to read ("daylist" and "discover_weekly" are light-reference feeds).'),
       timeRange: z
         .enum(['short_term', 'medium_term', 'long_term'])
         .default('short_term')
@@ -1462,6 +1471,107 @@ export function createSpicetifyMcpServer(bridge) {
       limit: z.number().int().min(1).max(50).default(20).describe('Maximum entries to return (default 20, max 50).'),
     },
     async (params) => invoke('get_user_taste', params, 25000)
+  );
+
+  server.tool(
+    'get_listening_history',
+    'Read the zero-invasion local long-term Spotify listening history recorded silently 24/7 by Spotify Desktop (persisted in IndexedDB and mirrored to a client-agnostic backup at ~/.spicetify-mcp/listening-history.json, even readable offline). Returns deduplicated track & artist play counts + early-skip counts across customizable windows (24h, 3d, 7d, 14d, 30d, all) without chronological bloat, AND/OR a per-day breakdown showing total tracks played, listening minutes, dominant genres/styles, and deduplicated tracks/artists per date. Ideal for quickly understanding the user’s real recent taste, avoiding excessive repeats, and checking live DJ session feedback.',
+    {
+      window: z
+        .enum(['24h', '3d', '7d', '14d', '30d', 'all'])
+        .default('7d')
+        .describe('Time window to aggregate (default "7d"). Ignored if "date" or "days" is provided.'),
+      days: z
+        .number()
+        .int()
+        .min(1)
+        .max(365)
+        .optional()
+        .describe('Optional custom lookback window in days (1..365).'),
+      date: z
+        .string()
+        .regex(/^\d{4}-\d{2}-\d{2}$/)
+        .optional()
+        .describe('Optional single local date filter in YYYY-MM-DD format.'),
+      view: z
+        .enum(['summary', 'daily', 'both', 'status', 'sync', 'clear'])
+        .default('summary')
+        .describe('"summary" (deduplicated tracks/artists with playCount & topGenres), "daily" (per-day totals, styles & tracks), "both" (summary + daily), "status" (recorder & backup diagnostics), "sync" (force sync IndexedDB -> disk backup), or "clear" (wipe local history).'),
+      limit: z
+        .number()
+        .int()
+        .min(1)
+        .max(300)
+        .default(80)
+        .describe('Max deduplicated tracks/artists returned per section (default 80).'),
+    },
+    async (params) => {
+      try {
+        const { window = '7d', days, date, view = 'summary', limit = 80 } = params;
+
+        if (view === 'clear') {
+          let desktopCleared = false;
+          try {
+            await bridge.call('get_listening_history', { action: 'clear' }, 8000);
+            desktopCleared = true;
+          } catch {
+            // allow offline backup clear even if Spotify is closed
+          }
+          clearHistoryStore(historyFilePath);
+          return okResult({
+            ok: true,
+            view: 'clear',
+            desktopCleared,
+            backupCleared: true,
+            backupFile: historyFilePath,
+          });
+        }
+
+        const diskStore = loadHistoryStore(historyFilePath);
+        let mergedEvents = diskStore.events;
+        let recorderStatus = null;
+        let offlineBackupUsed = false;
+
+        try {
+          const live = await bridge.call('get_listening_history', { action: 'export_events' }, 15000);
+          recorderStatus = live?.status || null;
+          if (Array.isArray(live?.events)) {
+            mergedEvents = mergeHistoryEvents(diskStore.events, live.events);
+            saveHistoryStore({ ...diskStore, events: mergedEvents }, historyFilePath);
+          }
+        } catch {
+          offlineBackupUsed = true;
+        }
+
+        if (view === 'status' || view === 'sync') {
+          const earliest = mergedEvents.length ? mergedEvents[mergedEvents.length - 1] : null;
+          const latest = mergedEvents.length ? mergedEvents[0] : null;
+          return okResult({
+            ok: true,
+            view,
+            synced: !offlineBackupUsed,
+            backupFile: historyFilePath,
+            totalStoredEvents: mergedEvents.length,
+            earliestDate: earliest?.date || null,
+            latestDate: latest?.date || null,
+            ...(offlineBackupUsed ? { offlineBackupUsed: true } : {}),
+            ...(recorderStatus ? { recorder: recorderStatus } : {}),
+          });
+        }
+
+        const aggregated = aggregateListeningHistory(mergedEvents, { window, days, date, view, limit });
+        return okResult({
+          ok: true,
+          ...aggregated,
+          backupFile: historyFilePath,
+          totalStoredEvents: mergedEvents.length,
+          ...(offlineBackupUsed ? { offlineBackupUsed: true } : {}),
+          ...(recorderStatus ? { recorder: recorderStatus } : {}),
+        });
+      } catch (err) {
+        return errResult(err);
+      }
+    }
   );
 
   server.tool(
