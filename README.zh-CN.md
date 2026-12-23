@@ -8,7 +8,7 @@
 
 # Spotify MCP
 
-轻量级**完全独立**的 Spotify 桌面端 MCP 服务器，将 AI Agent（Antigravity、Codex、Claude Code、DeepSeek Harness、Cursor、Claude Desktop 等）直接连接到官方 **Spotify Desktop** —— **零 Spicetify 依赖、无需 Spotify 开发者应用、无需 OAuth、不受公开 Web API 限流限制**（如果本机已经装了 Spicetify 用主题，也会自动检测并零冲突共存）。
+轻量级**完全独立**的 Spotify 桌面端 MCP 服务器，将 AI Agent（Antigravity、Codex、Claude Code、DeepSeek Harness、Cursor、Claude Desktop 等）直接连接到官方 **Spotify Desktop** —— **无需 Spotify 开发者应用、无需 OAuth、不受公开 Web API 限流限制**（如果本机已经装了 Spicetify 用主题，也会自动检测并零冲突共存）。
 
 ## 让 Agent 帮你安装
 

@@ -8,11 +8,11 @@
 
 # Spotify MCP
 
-Lightweight **standalone** MCP server bridging AI agents (Antigravity, Codex, Claude Code, DeepSeek Harness, Cursor, Claude Desktop) directly to official **Spotify Desktop** — **zero Spicetify dependency, no Spotify Developer App, no OAuth, and no public Web API rate-limit walls** (and coexists seamlessly if you already use Spicetify for themes).
+Lightweight **standalone** MCP server bridging AI agents (Antigravity, Codex, Claude Code, DeepSeek Harness, Cursor, Claude Desktop) directly to official **Spotify Desktop** — **No Spotify Developer App, no OAuth, and no public Web API rate-limit walls** (and coexists seamlessly if you already use Spicetify for themes).
 
 ## Let an AI Agent Install It for You
 
-Using an AI coding agent (**Antigravity, Codex, Claude Code, DeepSeek Harness, Cursor**, etc.)? Just send this prompt — the agent will follow [AGENT_INSTALL.md](./AGENT_INSTALL.md) to ask for a permanent directory, check/install prerequisites, patch Spotify Desktop, verify with `doctor --deep`, and wire **both** the MCP server and the 3 Agent Skills into your chosen harness(es):
+Using an AI coding agent (**Antigravity, Codex, Claude Code, DeepSeek Harness, Cursor**, etc.) Just send this prompt — the agent will follow [AGENT_INSTALL.md](./AGENT_INSTALL.md) to ask for a permanent directory, check/install prerequisites, patch Spotify Desktop, verify with `doctor --deep`, and wire **both** the MCP server and the 3 Agent Skills into your chosen harness(es):
 
 ```text
 Please follow AGENT_INSTALL.md in https://github.com/Invis1ble-2/Spotify-MCP to install Spotify MCP for me, and wire both the MCP server and its Agent Skills into my agent harness.
