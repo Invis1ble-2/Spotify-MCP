@@ -154,11 +154,12 @@ test('Bridge strict mode (requireWsToken) rejects Spotify origin without token',
   }
 });
 
-test('MCP Server exposes all 30 tools + 1 resource and handles calls cleanly', async () => {
+test('MCP Server exposes all 31 tools + 1 resource and handles calls cleanly', async () => {
   const token = 'mcp-test-token-1234567890';
   const bridge = new SpicetifyBridge({ port: 0, token, graphqlHashes: {} });
   const status = await bridge.start();
   const tmpHistFile = path.join(os.tmpdir(), `spotify-mcp-bridge-hist-${Date.now()}.json`);
+  const tmpMixFile = path.join(os.tmpdir(), `spotify-mcp-bridge-mix-${Date.now()}.json`);
   const nowTs = Date.now();
 
   const mockSpotify = new WebSocket(`ws://127.0.0.1:${status.port}/?token=${token}`, {
@@ -194,6 +195,25 @@ test('MCP Server exposes all 30 tools + 1 resource and handles calls cleanly', a
         );
         return;
       }
+      if (msg.method === 'resolve_tracks_for_mix') {
+        const uris = msg.params?.trackUris || [];
+        mockSpotify.send(
+          JSON.stringify({
+            type: 'response',
+            id: msg.id,
+            result: {
+              ok: true,
+              tracks: uris.map((u, idx) => ({
+                uri: u,
+                name: `Resolved Track ${idx + 1}`,
+                artists: [{ name: `Artist ${idx + 1}`, uri: `spotify:artist:a${idx + 1}` }],
+                genres: ['r&b', 'chillwave'],
+              })),
+            },
+          })
+        );
+        return;
+      }
       mockSpotify.send(
         JSON.stringify({
           type: 'response',
@@ -205,7 +225,10 @@ test('MCP Server exposes all 30 tools + 1 resource and handles calls cleanly', a
   });
   await new Promise((resolve) => mockSpotify.once('open', resolve));
 
-  const mcpServer = createSpicetifyMcpServer(bridge, { historyFile: tmpHistFile });
+  const mcpServer = createSpicetifyMcpServer(bridge, {
+    historyFile: tmpHistFile,
+    mixHistoryFile: tmpMixFile,
+  });
   const client = new Client({ name: 'test-client', version: '0.1.0' });
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
 
@@ -235,6 +258,7 @@ test('MCP Server exposes all 30 tools + 1 resource and handles calls cleanly', a
       'list_playlists_tree',
       'manage_devices_and_jam',
       'manage_library',
+      'manage_mix_history',
       'manage_queue',
       'navigate_to',
       'play_uri',
@@ -400,12 +424,68 @@ test('MCP Server exposes all 30 tools + 1 resource and handles calls cleanly', a
     const dwParsed = JSON.parse(dwRes.content[0].text);
     assert.equal(dwParsed.params.mode, 'discover_weekly');
 
+    // Validate manage_mix_history start -> update -> list -> complete -> immutable rejection
+    const mixStart = await client.callTool({
+      name: 'manage_mix_history',
+      arguments: {
+        action: 'start',
+        theme: 'Midnight Groove Test',
+        trackUris: ['spotify:track:m1'],
+      },
+    });
+    assert.equal(mixStart.isError, undefined);
+    const mixStartParsed = JSON.parse(mixStart.content[0].text);
+    assert.equal(mixStartParsed.mix.status, 'in_progress');
+    assert.equal(mixStartParsed.mix.trackCount, 1);
+    assert.ok(mixStartParsed.sessionToken);
+
+    const mixUpd = await client.callTool({
+      name: 'manage_mix_history',
+      arguments: {
+        action: 'update',
+        mixId: mixStartParsed.mixId,
+        sessionToken: mixStartParsed.sessionToken,
+        addTrackUris: ['spotify:track:m2'],
+        chapterNote: 'Act 2 lift',
+      },
+    });
+    assert.equal(mixUpd.isError, undefined);
+    const mixUpdParsed = JSON.parse(mixUpd.content[0].text);
+    assert.equal(mixUpdParsed.addedTrackCount, 1);
+    assert.equal(mixUpdParsed.mix.trackCount, 2);
+
+    const mixDone = await client.callTool({
+      name: 'manage_mix_history',
+      arguments: {
+        action: 'complete',
+        mixId: mixStartParsed.mixId,
+        sessionToken: mixStartParsed.sessionToken,
+        syncFromHistory: false,
+      },
+    });
+    assert.equal(mixDone.isError, undefined);
+    const mixDoneParsed = JSON.parse(mixDone.content[0].text);
+    assert.equal(mixDoneParsed.mix.status, 'completed');
+    assert.equal(mixDoneParsed.locked, true);
+
+    const tamperRes = await client.callTool({
+      name: 'manage_mix_history',
+      arguments: {
+        action: 'update',
+        mixId: mixStartParsed.mixId,
+        takeover: true,
+        notes: 'should fail',
+      },
+    });
+    assert.equal(tamperRes.isError, true);
+
     // Read resource
     const resRead = await client.readResource({ uri: 'spotify://now-playing' });
     const resData = JSON.parse(resRead.contents[0].text);
     assert.equal(resData.method, 'get_now_playing');
   } finally {
     await fs.unlink(tmpHistFile).catch(() => {});
+    await fs.unlink(tmpMixFile).catch(() => {});
     mockSpotify.close();
     await client.close();
     await bridge.stop();

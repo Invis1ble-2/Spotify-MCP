@@ -1,8 +1,8 @@
 ---
 name: spotify-mcp-skill
 description: >-
-  Master hub skill for Spotify MCP (30 tools bridging AI agents to Spotify Desktop).
-  Load this whenever starting a Spotify task to see the full 30-tool map, pick the right
+  Master hub skill for Spotify MCP (31 tools bridging AI agents to Spotify Desktop).
+  Load this whenever starting a Spotify task to see the full 31-tool map, pick the right
   discovery/history/metadata/audio tools instead of stopping at basic playback, and route
   into the specialist skills (spotify-discovery for crate-digging & web research,
   spotify-dj for living radio sets, adaptive mixing & AI DJ voiceovers).
@@ -10,9 +10,9 @@ description: >-
 
 # Spotify MCP — Master Skill Hub
 
-**Spotify MCP** gives AI agents direct, zero-rate-limit control over Spotify Desktop (currently powered by Spicetify internal APIs, with client-agnostic local listening history backup at `~/.spicetify-mcp/listening-history.json`).
+**Spotify MCP** gives AI agents direct, zero-rate-limit control over Spotify Desktop (currently powered by Spicetify internal APIs, with client-agnostic local listening & mix history backups under `~/.spicetify-mcp/`).
 
-Most agents underuse this plugin by stopping at `play_uri`, `search`, and `set_playlist_mix`. Use this hub to unlock the **entire 30-tool surface** and load the right specialist skill for the job.
+Most agents underuse this plugin by stopping at `play_uri`, `search`, and `set_playlist_mix`. Use this hub to unlock the **entire 31-tool surface** and load the right specialist skill for the job.
 
 ---
 
@@ -28,10 +28,11 @@ Most agents underuse this plugin by stopping at `play_uri`, `search`, and `set_p
 
 ---
 
-## 2. Complete 30-Tool Atlas (Don't Ignore the High-Leverage Tools!)
+## 2. Complete 31-Tool Atlas (Don't Ignore the High-Leverage Tools!)
 
-### A. Long-Term Local History & Taste Intelligence (2)
+### A. Long-Term Local History, Mix Memory & Taste Intelligence (3)
 - **`get_listening_history`** *(High-value — call early!)*: Zero-invasion 24/7 local recorder persisted in Spotify IndexedDB and mirrored to `~/.spicetify-mcp/listening-history.json` (even readable offline). Returns deduplicated track/artist play counts + early-skip signals across `24h / 3d / 7d / 14d / 30d / all` (`view="summary"`), per-day totals/styles/tracks (`view="daily"`), or `"both"`.
+- **`manage_mix_history`** *(Cross-session DJ show memory!)*: Lightweight local log of curated DJ/radio mixes (`~/.spicetify-mcp/mix-history.json`, works offline). Automatically extracts tracks, artists, and native genres from `playlistUri`/`trackUris`/listening history; protects active `in_progress` mixes via `sessionToken`, permanently locks `completed` mixes, and **auto-seals after 3 hours of no new tracks added** with zero maintenance.
 - **`get_user_taste`**: Spotify's own feeds — `top_content` (`short_term` / `medium_term` / `long_term`), `recent_history` (~50 recent), `whats_new` (Release Radar), `friend_activity`, plus **light-reference** `daylist` (live time-of-day title + mood tags) and `discover_weekly` (obscure weekly spice).
 
 ### B. Zero-Rate-Limit Discovery & Deep Music Knowledge (4)

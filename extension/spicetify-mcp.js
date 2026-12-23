@@ -2015,15 +2015,105 @@
       throw new Error(`Unsupported get_user_taste mode: ${mode}`);
     },
 
-    async get_listening_history({ action = 'export_events', sinceTs = 0, clear = false, enrichLimit = 15 } = {}) {
+    async get_listening_history({ action = 'export_events', sinceTs = 0, clear = false, enrichLimit = 30 } = {}) {
       if (action === 'clear' || clear === true) {
         await clearLocalListeningHistory();
         return { ok: true, cleared: true };
       }
       return await exportLocalListeningHistory({
         sinceTs: Number(sinceTs) || 0,
-        enrichLimit: Math.max(0, Math.min(50, Number(enrichLimit) || 15)),
+        enrichLimit: Math.max(0, Math.min(80, Number(enrichLimit) || 30)),
       });
+    },
+
+    async resolve_tracks_for_mix({ playlistUri = null, trackUris = [] } = {}) {
+      const resolvedMap = new Map();
+      const order = [];
+      let playlistName = null;
+
+      if (playlistUri) {
+        const pl = await handlers.get_playlist_tracks({ playlistUri, offset: 0, limit: 100 });
+        playlistName = pl?.playlist?.name || null;
+        for (const item of pl?.items || []) {
+          if (!item?.uri) continue;
+          if (!resolvedMap.has(item.uri)) {
+            resolvedMap.set(item.uri, {
+              uri: item.uri,
+              name: item.name || item.uri,
+              artists: (item.artists || []).map((a) => ({ name: a?.name || null, uri: a?.uri || null })).filter((a) => a.name || a.uri),
+              durationMs: item.durationMs ?? null,
+            });
+            order.push(item.uri);
+          }
+        }
+      }
+
+      const missingUris = [];
+      for (const raw of Array.isArray(trackUris) ? trackUris : []) {
+        const u = String(raw || '').trim();
+        if (!u || resolvedMap.has(u)) continue;
+        resolvedMap.set(u, { uri: u, name: u, artists: [], durationMs: null });
+        order.push(u);
+        if (u.startsWith('spotify:track:')) missingUris.push(u);
+      }
+
+      // Resolve metadata for explicit trackUris in small batches of 6
+      for (let i = 0; i < missingUris.length; i += 6) {
+        const batch = missingUris.slice(i, i + 6);
+        await Promise.allSettled(
+          batch.map(async (u) => {
+            const trackId = u.split(':')[2];
+            if (!trackId) return;
+            const meta = await fetchTrackMetaFallback(u, trackId);
+            if (meta?.name) {
+              resolvedMap.set(u, {
+                uri: u,
+                name: meta.name,
+                artists: meta.artists || [],
+                durationMs: meta.durationMs ?? null,
+              });
+            }
+          })
+        );
+      }
+
+      // Enrich per-track genres using Spotify native MetadataExtensions kind 6 (TRACK_DESCRIPTOR) + IndexedDB cache
+      const genreMap = new Map();
+      const idbGenres = await idbGetAll('artist_genres');
+      for (const [k, v] of memoryArtistGenres.entries()) genreMap.set(k, v);
+      if (Array.isArray(idbGenres)) {
+        for (const rec of idbGenres) {
+          if (rec?.artistUri) {
+            genreMap.set(rec.artistUri, rec);
+            memoryArtistGenres.set(rec.artistUri, rec);
+          }
+        }
+      }
+
+      const uncached = order.filter((u) => {
+        if (!u.startsWith('spotify:track:')) return false;
+        const c = genreMap.get(u);
+        return !c || c.v !== 2 || Date.now() - c.fetchedAt >= GENRE_CACHE_TTL_MS;
+      });
+      for (let i = 0; i < uncached.length; i += 30) {
+        await batchEnrichTrackGenresInline(uncached.slice(i, i + 30), genreMap);
+      }
+
+      const tracks = order.map((u) => {
+        const t = resolvedMap.get(u);
+        const cached = genreMap.get(u);
+        const genres = Array.isArray(cached?.genres) ? cached.genres : [];
+        return {
+          ...t,
+          ...(genres.length ? { genres } : {}),
+        };
+      });
+
+      return {
+        ok: true,
+        ...(playlistUri ? { playlistUri, playlistName } : {}),
+        tracks,
+      };
     },
 
     async prompted_playlist({

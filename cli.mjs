@@ -13,6 +13,7 @@ import {
 } from './server/config.mjs';
 import { loadSearchGraphQLHashes } from './server/hash-loader.mjs';
 import { HISTORY_FILE, loadHistoryStore } from './server/history-store.mjs';
+import { loadMixHistoryStore, MIX_HISTORY_FILE } from './server/mix-history-store.mjs';
 import { maskTtsConfigForDisplay, resolveTtsConfig } from './server/tts-client.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -95,6 +96,9 @@ async function doctor() {
   console.log(`Config file      : ${config.configFile}`);
   const histStore = loadHistoryStore(HISTORY_FILE);
   console.log(`History backup   : ${HISTORY_FILE} (${histStore.events.length} events)`);
+  const mixStore = loadMixHistoryStore(MIX_HISTORY_FILE);
+  const activeMixes = mixStore.mixes.filter((m) => m.status === 'in_progress').length;
+  console.log(`Mix history      : ${MIX_HISTORY_FILE} (${mixStore.mixes.length} mixes, ${activeMixes} active)`);
   console.log(`Bridge endpoint  : ws://${config.host}:${config.port}`);
   console.log(`Spotify XPUI dir : ${xpuiDir || 'NOT FOUND'}`);
   console.log(`Search GQL hashes: ${Object.keys(hashes).length} (${Object.keys(hashes).join(', ') || 'none'})`);

@@ -44,8 +44,13 @@ A great DJ is **not** someone who forces a 16-bar beatmatched overlap on every s
    - Alternate lift, groove, release/breather, mood pivot, and warm landing. Let energy dip and breathe so highs actually feel earned.
 4. **Welcome Deliberate Style Pivots & Wildcards**:
    - Do **not** lock an entire set into one narrow homogenized sub-genre. Intentionally schedule 1–2 tasteful genre/mood pivots or wildcard tracks that share texture/feeling (drum pocket, synth warmth, melancholy, nocturnal sheen) even when genre changes — and bridge big turns with a natural fade or a crisp radio voiceover!
-5. **Soft Repeat-Awareness**:
-   - Check `get_listening_history(window="14d", view="summary")` before curating so you avoid repeating tracks/artists the user has already spun heavily recently — apply flexible musical judgment, not rigid bans.
+5. **Soft Repeat-Awareness & Cross-Session Mix Memory (`manage_mix_history`)**:
+   - Before starting a new session, quickly check `get_listening_history(window="14d", view="summary")` **and** `manage_mix_history(action="list", limit=8)` so you avoid repeating the exact same theme/tracks across recent sessions — and can naturally reference past shows in radio commentary!
+   - **Record & Lifecycle Rules (Zero-Maintenance Default)**:
+     - When starting a curated set or radio session, call `manage_mix_history(action="start", theme=..., activity=..., playlistUri=... | trackUris=...)` — the plugin automatically resolves all track names, artists, and native Spotify genres (no manual listing needed) and returns a `sessionToken`.
+     - Whenever you add more songs or cook Act 2 / Act 3, call `manage_mix_history(action="update", mixId=..., sessionToken=..., addTrackUris=..., chapterNote=...)` — adding new tracks automatically refreshes the 3-hour idle timer.
+     - **Default to 3-Hour Auto-Seal (No Manual Maintenance Needed)**: Unless the user **explicitly states they are finished / won't be adding more tracks**, leave the mix `in_progress` and do **not** run background maintenance to close it — if no new tracks are added for **3 hours**, the plugin automatically seals & locks it as `completed (idle_timeout)` and sweeps any played tracks from local listening history.
+     - Call `manage_mix_history(action="complete", mixId=..., sessionToken=..., notes=...)` immediately **only** when the user explicitly confirms the mix is wrapped up (once `completed`, it is permanently immutable and cannot be reopened or tampered with). Never overwrite another session's active `in_progress` mix without explicit user intent (`takeover=true` or `autoCompletePrevious=true`).
 
 ---
 

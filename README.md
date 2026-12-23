@@ -65,7 +65,7 @@ command = "node"
 args = ["/absolute/path/to/Spicetify-MCP/server/index.mjs"]
 ```
 
-## Available Tools (30) + Resource (1)
+## Available Tools (31) + Resource (1)
 
 - **Read (5)**: `get_now_playing`, `get_queue`, `list_playlists_tree` (preserves folders), `get_playlist_tracks` (supports `"liked"`), `search` (`track` / `artist` / `album` / `playlist` / `all`), Resource `spotify://now-playing`
 - **Playback & UI Control (4)**: `playback_control` (`play`, `pause`, `toggle_play`, `next`, `previous`, `seek`, `set_volume`, `set_mute`, `set_shuffle`, `set_repeat`, `toggle_like`, `set_sleep_timer`, `set_speed`), `play_uri`, `add_to_queue`, `navigate_to`
@@ -74,8 +74,9 @@ args = ["/absolute/path/to/Spicetify-MCP/server/index.mjs"]
   - `manage_queue` — `play_next` (insert right after current track), `insert`, `remove`, `reorder`, `clear`.
   - `edit_playlist` — In-place `reorder` (partial move or full `orderedUids` BPM/Camelot sort without recreating the playlist), `update_details` (rename/description), `pin`/`unpin`, and `create_folder`/`rename_folder`/`move_to_folder`.
   - `manage_library` — `list` saved albums/artists/playlists or imported `local_files`, `save`/`remove`/`contains`, and `follow`/`unfollow`/`is_following`.
-- **Discovery, Knowledge Graph & Long-Term Taste (5)**:
+- **Discovery, Knowledge Graph & Long-Term Taste (6)**:
   - `get_listening_history` — Zero-invasion 24/7 local listening history (Spotify IndexedDB + client-agnostic backup at `~/.spicetify-mcp/listening-history.json`, works offline): deduplicated track & artist play counts + early-skip signals over `24h / 3d / 7d / 14d / 30d / all`, plus per-day genre/style and track breakdowns.
+  - `manage_mix_history` — Lightweight cross-session AI DJ mix history (`~/.spicetify-mcp/mix-history.json`, works offline): tracks mix themes, `in_progress` → permanently locked `completed` status with `sessionToken` multi-agent protection, automatic track/artist/genre extraction from `playlistUri`/`trackUris`/listening history, and zero-maintenance **3-hour idle auto-completion** when no new tracks are added.
   - `get_recommendations` — Zero-rate-limit `track_radio`, `similar_tracks`, `similar_albums`, `playlist` recommendations, and `artist_related`.
   - `get_music_info` — Deep GraphQL metadata for `track` (playcount + songwriter/producer/mixer credits), `artist` (stats, top tracks, albums/singles, related artists, optional full discography), and `album` (complete tracklist, label, release date).
   - `get_user_taste` — `top_content` (short/medium/long-term Top Artists & Tracks), `recent_history`, `whats_new` (Release Radar), `friend_activity`, plus light-reference `daylist` (live time-of-day title + mood tags) and `discover_weekly`.

@@ -28,6 +28,17 @@ import {
   mergeHistoryEvents,
   saveHistoryStore,
 } from './history-store.mjs';
+import {
+  completeMix,
+  deleteMix,
+  loadMixHistoryStore,
+  MIX_HISTORY_FILE,
+  reconcileExpiredMixes,
+  sanitizeMixForOutput,
+  saveMixHistoryStore,
+  startMix,
+  updateMix,
+} from './mix-history-store.mjs';
 import { maskTtsConfigForDisplay, resolveTtsConfig, resolveVoiceoverAudio, saveVoiceoverToFile } from './tts-client.mjs';
 import { renderTrackWaveformPng, renderTransitionWaveformPng } from './waveform-renderer.mjs';
 
@@ -57,6 +68,7 @@ function errResult(err) {
 
 export function createSpicetifyMcpServer(bridge, options = {}) {
   const historyFilePath = options.historyFile || HISTORY_FILE;
+  const mixHistoryFilePath = options.mixHistoryFile || MIX_HISTORY_FILE;
   const server = new McpServer({
     name: 'spotify-mcp',
     version: '0.5.0',
@@ -1568,6 +1580,298 @@ export function createSpicetifyMcpServer(bridge, options = {}) {
           ...(offlineBackupUsed ? { offlineBackupUsed: true } : {}),
           ...(recorderStatus ? { recorder: recorderStatus } : {}),
         });
+      } catch (err) {
+        return errResult(err);
+      }
+    }
+  );
+
+  server.tool(
+    'manage_mix_history',
+    'Lightweight cross-session AI DJ mix history stored locally at ~/.spicetify-mcp/mix-history.json (works offline). Tracks each curated mix/radio session’s theme, status ("in_progress" -> immutable "completed"), and automatically extracts & aggregates tracks, artists, and native Spotify genres from playlistUri, trackUris, and/or local listening history. Enforces a sessionToken lock so other agents/sessions cannot accidentally tamper with an active mix (unless takeover=true), permanently locks completed mixes, and automatically seals any in_progress mix as "completed" (idle_timeout) if 3 hours pass with no new tracks added.',
+    {
+      action: z
+        .enum(['list', 'get', 'start', 'update', 'complete', 'delete'])
+        .default('list')
+        .describe('"list" (compact cards of past/active mixes), "get" (full mix details + tracks), "start" (begin a new in_progress mix; returns sessionToken), "update" (append tracks/chapters/notes while in_progress; adding new tracks resets the 3h idle clock), "complete" (finalize & permanently lock mix), or "delete" (remove a mix entry by mixId).'),
+      mixId: z.string().optional().describe('Target mix ID (defaults to active in_progress mix for update/complete/get).'),
+      sessionToken: z
+        .string()
+        .optional()
+        .describe('Lease token returned by action="start" (required to mutate an active in_progress mix unless takeover=true).'),
+      takeover: z
+        .boolean()
+        .default(false)
+        .describe('Explicitly take ownership of an active in_progress mix from another session (issues a new sessionToken).'),
+      theme: z.string().min(1).max(200).optional().describe('Mix theme / show title (required for action="start").'),
+      activity: z
+        .string()
+        .max(120)
+        .optional()
+        .describe('Optional listening context (e.g. "coding", "late-night unwind", "endless radio", "workout").'),
+      notes: z.string().max(1000).optional().describe('Optional curatorial notes, mood arc summary, or wrap-up notes.'),
+      chapterNote: z
+        .string()
+        .max(400)
+        .optional()
+        .describe('For action="update": append a timestamped chapter/act note (great for multi-act endless radio).'),
+      playlistUri: z
+        .string()
+        .optional()
+        .describe('Optional Spotify playlist URI — plugin automatically reads all tracks, artists, and native genres.'),
+      trackUris: z
+        .array(z.string().min(1))
+        .max(100)
+        .optional()
+        .describe('Track URIs to include/append — plugin automatically resolves titles, artists, and native genres.'),
+      addTrackUris: z
+        .array(z.string().min(1))
+        .max(100)
+        .optional()
+        .describe('Alias for trackUris when appending tracks in action="update" or "complete".'),
+      replaceTracks: z
+        .boolean()
+        .default(false)
+        .describe('If true with playlistUri/trackUris, replace the track list snapshot rather than appending.'),
+      syncFromHistory: z
+        .boolean()
+        .default(true)
+        .describe('On action="complete" (and 3h idle auto-complete), also capture qualified plays from local listening history during the mix window (default true).'),
+      idleTimeoutMinutes: z
+        .number()
+        .int()
+        .min(15)
+        .max(1440)
+        .optional()
+        .describe('Idle auto-complete threshold in minutes with no new tracks added (default 180 = 3 hours).'),
+      autoCompletePrevious: z
+        .boolean()
+        .default(false)
+        .describe('For action="start": automatically finalize any existing active in_progress mix before starting a new one.'),
+      status: z
+        .enum(['all', 'in_progress', 'completed'])
+        .default('all')
+        .describe('Filter for action="list" (default "all").'),
+      includeTracks: z
+        .boolean()
+        .default(false)
+        .describe('For action="list": include full track arrays (default false for compact token-saving index cards).'),
+      limit: z.number().int().min(1).max(100).default(15).describe('Max mixes to return for action="list" (default 15).'),
+    },
+    async (params) => {
+      try {
+        const { action = 'list' } = params;
+
+        // Pull latest disk history (and optionally sync live events on complete) so idle auto-complete & completion sweep stay accurate
+        const getLatestHistoryEvents = async (tryLiveSync = false) => {
+          const disk = loadHistoryStore(historyFilePath);
+          if (!tryLiveSync) return disk.events;
+          try {
+            const live = await bridge.call('get_listening_history', { action: 'export_events' }, 8000);
+            if (Array.isArray(live?.events)) {
+              const merged = mergeHistoryEvents(disk.events, live.events);
+              saveHistoryStore({ ...disk, events: merged }, historyFilePath);
+              return merged;
+            }
+          } catch {
+            // offline fallback to disk backup
+          }
+          return disk.events;
+        };
+
+        const resolveIncomingTracks = async ({ playlistUri, uris, historyEvents }) => {
+          const mergedUris = Array.from(new Set((uris || []).map((u) => String(u || '').trim()).filter(Boolean)));
+          if (!playlistUri && mergedUris.length === 0) return [];
+          try {
+            const res = await bridge.call(
+              'resolve_tracks_for_mix',
+              { playlistUri: playlistUri || null, trackUris: mergedUris },
+              20000
+            );
+            if (Array.isArray(res?.tracks)) return res.tracks;
+          } catch {
+            // Offline fallback: resolve any matching URIs from local listening history cache
+          }
+          const byUri = new Map();
+          for (const ev of historyEvents || []) {
+            if (ev?.uri && !byUri.has(ev.uri)) byUri.set(ev.uri, ev);
+          }
+          return mergedUris.map((u) => {
+            const hit = byUri.get(u);
+            if (hit) {
+              return {
+                uri: u,
+                name: hit.name,
+                artists: hit.artists || [],
+                genres: hit.genres || [],
+                durationMs: hit.durationMs || 0,
+              };
+            }
+            return { uri: u, name: u, artists: [] };
+          });
+        };
+
+        const rawStore = loadMixHistoryStore(mixHistoryFilePath);
+        const historyEvents = await getLatestHistoryEvents(action === 'complete');
+        const reconciledRes = reconcileExpiredMixes(rawStore, { listeningHistoryEvents: historyEvents });
+        let store = reconciledRes.store;
+        if (reconciledRes.autoCompletedIds.length > 0) {
+          saveMixHistoryStore(store, mixHistoryFilePath);
+        }
+
+        if (action === 'list') {
+          const filtered = store.mixes.filter((m) => (params.status === 'all' ? true : m.status === params.status));
+          const activeMix = store.mixes.find((m) => m.status === 'in_progress') || null;
+          return okResult({
+            ok: true,
+            action: 'list',
+            mixHistoryFile: mixHistoryFilePath,
+            totalMixes: store.mixes.length,
+            activeMix: activeMix ? sanitizeMixForOutput(activeMix, { includeTracks: false }) : null,
+            ...(reconciledRes.autoCompletedIds.length > 0
+              ? { autoCompletedIdleIds: reconciledRes.autoCompletedIds }
+              : {}),
+            mixes: filtered
+              .slice(0, params.limit ?? 15)
+              .map((m) => sanitizeMixForOutput(m, { includeTracks: Boolean(params.includeTracks) })),
+          });
+        }
+
+        if (action === 'get') {
+          const target = params.mixId
+            ? store.mixes.find((m) => m.mixId === params.mixId)
+            : store.mixes.find((m) => m.status === 'in_progress');
+          if (!target) {
+            return okResult({
+              ok: true,
+              action: 'get',
+              found: false,
+              mix: null,
+              ...(reconciledRes.autoCompletedIds.length > 0
+                ? { autoCompletedIdleIds: reconciledRes.autoCompletedIds }
+                : {}),
+            });
+          }
+          return okResult({
+            ok: true,
+            action: 'get',
+            found: true,
+            mix: sanitizeMixForOutput(target, { includeTracks: true }),
+            ...(reconciledRes.autoCompletedIds.length > 0
+              ? { autoCompletedIdleIds: reconciledRes.autoCompletedIds }
+              : {}),
+          });
+        }
+
+        if (action === 'delete') {
+          const del = deleteMix(store, params.mixId);
+          if (del.deleted) saveMixHistoryStore(del.store, mixHistoryFilePath);
+          return okResult({
+            ok: true,
+            action: 'delete',
+            mixId: params.mixId,
+            deleted: del.deleted,
+            remainingMixes: del.store.mixes.length,
+          });
+        }
+
+        const combinedUris = [...(params.trackUris || []), ...(params.addTrackUris || [])];
+
+        if (action === 'start') {
+          const tracks = await resolveIncomingTracks({
+            playlistUri: params.playlistUri,
+            uris: combinedUris,
+            historyEvents,
+          });
+          const res = startMix(store, {
+            theme: params.theme,
+            activity: params.activity,
+            notes: params.notes,
+            playlistUri: params.playlistUri,
+            tracks,
+            idleTimeoutMinutes: params.idleTimeoutMinutes,
+            autoCompletePrevious: Boolean(params.autoCompletePrevious),
+            listeningHistoryEvents: historyEvents,
+          });
+          saveMixHistoryStore(res.store, mixHistoryFilePath);
+          return okResult({
+            ok: true,
+            action: 'start',
+            mixId: res.mix.mixId,
+            sessionToken: res.sessionToken,
+            ...(res.autoCompletedPreviousId ? { autoCompletedPreviousId: res.autoCompletedPreviousId } : {}),
+            mix: sanitizeMixForOutput(res.mix, { includeTracks: true }),
+            tip: 'Keep sessionToken to update or complete this mix. Adding new tracks refreshes the 3h idle auto-complete timer; call action="complete" when finished to lock it permanently.',
+          });
+        }
+
+        if (action === 'update') {
+          const activeTarget = params.mixId
+            ? store.mixes.find((m) => m.mixId === params.mixId)
+            : store.mixes.find((m) => m.status === 'in_progress');
+          const effectivePlaylistUri = params.playlistUri ?? (params.replaceTracks ? activeTarget?.playlistUri : null);
+          const tracks = await resolveIncomingTracks({
+            playlistUri: effectivePlaylistUri,
+            uris: combinedUris,
+            historyEvents,
+          });
+          const res = updateMix(store, {
+            mixId: params.mixId,
+            sessionToken: params.sessionToken,
+            takeover: Boolean(params.takeover),
+            theme: params.theme,
+            activity: params.activity,
+            notes: params.notes,
+            chapterNote: params.chapterNote,
+            playlistUri: params.playlistUri,
+            tracks,
+            replaceTracks: Boolean(params.replaceTracks),
+            idleTimeoutMinutes: params.idleTimeoutMinutes,
+            listeningHistoryEvents: historyEvents,
+          });
+          saveMixHistoryStore(res.store, mixHistoryFilePath);
+          return okResult({
+            ok: true,
+            action: 'update',
+            mixId: res.mix.mixId,
+            addedTrackCount: res.addedTrackCount,
+            ...(res.sessionToken ? { sessionToken: res.sessionToken } : {}),
+            mix: sanitizeMixForOutput(res.mix, { includeTracks: true }),
+          });
+        }
+
+        if (action === 'complete') {
+          const activeTarget = params.mixId
+            ? store.mixes.find((m) => m.mixId === params.mixId)
+            : store.mixes.find((m) => m.status === 'in_progress');
+          const effectivePlaylistUri = params.playlistUri ?? activeTarget?.playlistUri ?? null;
+          const tracks = await resolveIncomingTracks({
+            playlistUri: effectivePlaylistUri,
+            uris: combinedUris,
+            historyEvents,
+          });
+          const res = completeMix(store, {
+            mixId: params.mixId,
+            sessionToken: params.sessionToken,
+            takeover: Boolean(params.takeover),
+            theme: params.theme,
+            notes: params.notes,
+            tracks,
+            replaceTracks: Boolean(params.replaceTracks),
+            syncFromHistory: params.syncFromHistory !== false,
+            listeningHistoryEvents: historyEvents,
+          });
+          saveMixHistoryStore(res.store, mixHistoryFilePath);
+          return okResult({
+            ok: true,
+            action: 'complete',
+            mixId: res.mix.mixId,
+            locked: true,
+            mix: sanitizeMixForOutput(res.mix, { includeTracks: true }),
+          });
+        }
+
+        throw new Error(`Unsupported manage_mix_history action: ${action}`);
       } catch (err) {
         return errResult(err);
       }
