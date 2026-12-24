@@ -6,6 +6,7 @@ import test from 'node:test';
 import {
   aggregateListeningHistory,
   clearHistoryStore,
+  computeHistoryTickDelta,
   loadHistoryStore,
   mergeHistoryEvents,
   saveHistoryStore,
@@ -141,6 +142,7 @@ test('aggregateListeningHistory produces deduplicated summary and daily style/tr
   assert.equal(res7d.daily[0].date, toLocalDateKey(day1));
   assert.equal(res7d.daily[0].totalPlays, 2);
   assert.equal(res7d.daily[0].totalSkips, 1);
+  assert.equal(res7d.daily[0].uniqueTracks, 2);
   assert.equal(res7d.daily[0].tracks[0].playCount, 2);
 
   // 14d window includes day10
@@ -180,4 +182,87 @@ test('saveHistoryStore, loadHistoryStore, and clearHistoryStore persist atomical
   } finally {
     await fs.unlink(tmpFile).catch(() => {});
   }
+});
+
+test('computeHistoryTickDelta survives Chromium 60s background throttling without false early skips or sleep inflation', () => {
+  // 1. Minimized 83s track plays completely with zero timer ticks until songchange
+  const fullBg = computeHistoryTickDelta({
+    isPlaying: true,
+    wallElapsed: 83000,
+    durationMs: 83000,
+    lastProgressMs: 0,
+    progressMs: 0,
+    isTrackChange: true,
+  });
+  assert.equal(fullBg.deltaMs, 83000);
+  assert.equal(fullBg.isRepeatLoop, false);
+
+  // 2. Minimized 60s throttled mid-track tick advances faithfully with progressMs
+  const midBg = computeHistoryTickDelta({
+    isPlaying: true,
+    wallElapsed: 60000,
+    durationMs: 240000,
+    lastProgressMs: 10000,
+    progressMs: 70000,
+    isTrackChange: false,
+  });
+  assert.equal(midBg.deltaMs, 60000);
+
+  // 3. Forward scrub (1s wall clock, +120s progress) does NOT inflate listening time
+  const scrub = computeHistoryTickDelta({
+    isPlaying: true,
+    wallElapsed: 1000,
+    durationMs: 240000,
+    lastProgressMs: 10000,
+    progressMs: 130000,
+    isTrackChange: false,
+  });
+  assert.equal(scrub.deltaMs, 1000);
+
+  // 4. Genuine early skip at 11s stays 11s
+  const realSkip = computeHistoryTickDelta({
+    isPlaying: true,
+    wallElapsed: 11000,
+    durationMs: 180000,
+    lastProgressMs: 0,
+    progressMs: 0,
+    isTrackChange: true,
+  });
+  assert.equal(realSkip.deltaMs, 11000);
+
+  // 5. Repeat-1 loop across 60s throttled interval splits remaining finish + new loop accum cleanly
+  const loop = computeHistoryTickDelta({
+    isPlaying: true,
+    wallElapsed: 60000,
+    durationMs: 200000,
+    lastProgressMs: 155000,
+    progressMs: 15000,
+    isTrackChange: false,
+  });
+  assert.equal(loop.isRepeatLoop, true);
+  assert.equal(loop.deltaMs, 45000);
+  assert.equal(loop.nextLoopAccum, 15000);
+
+  // 5b. Manual backward scrub in 1s does NOT falsely trigger Repeat-1 loop
+  const backScrub = computeHistoryTickDelta({
+    isPlaying: true,
+    wallElapsed: 1000,
+    durationMs: 200000,
+    lastProgressMs: 155000,
+    progressMs: 15000,
+    isTrackChange: false,
+  });
+  assert.equal(backScrub.isRepeatLoop, false);
+  assert.equal(backScrub.deltaMs, 1000);
+
+  // 6. Laptop sleep for 4 hours returns 0ms (sleep guard)
+  const slept = computeHistoryTickDelta({
+    isPlaying: true,
+    wallElapsed: 4 * 3600 * 1000,
+    durationMs: 200000,
+    lastProgressMs: 30000,
+    progressMs: 30000,
+    isTrackChange: true,
+  });
+  assert.equal(slept.deltaMs, 0);
 });

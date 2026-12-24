@@ -120,6 +120,51 @@ export function saveHistoryStore(store, filePath = HISTORY_FILE) {
   return payload;
 }
 
+export function computeHistoryTickDelta({
+  isPlaying,
+  wallElapsed,
+  durationMs,
+  lastProgressMs,
+  progressMs,
+  isTrackChange,
+}) {
+  if (!isPlaying || !Number.isFinite(wallElapsed) || wallElapsed <= 0) {
+    return { deltaMs: 0, isRepeatLoop: false, nextLoopAccum: 0 };
+  }
+  const dur = Math.max(0, Number(durationMs) || 0);
+  const prevPos = Math.max(0, Number(lastProgressMs) || 0);
+  const curPos = Math.max(0, Number(progressMs) || 0);
+
+  const maxNormalGap = Math.max(dur + 30000, 15 * 60 * 1000);
+  if (wallElapsed > maxNormalGap) {
+    return { deltaMs: 0, isRepeatLoop: false, nextLoopAccum: 0 };
+  }
+
+  if (isTrackChange) {
+    const remaining = dur > 0 ? Math.max(0, dur - prevPos) + 2000 : 600000;
+    return { deltaMs: Math.min(wallElapsed, remaining), isRepeatLoop: false, nextLoopAccum: 0 };
+  }
+
+  const remaining = Math.max(0, dur - prevPos);
+  const wrappedElapsed = remaining + curPos;
+  const isRepeatWrap =
+    dur > 20000 &&
+    curPos < prevPos &&
+    wallElapsed >= Math.max(1000, remaining - 3000) &&
+    Math.abs(wrappedElapsed - wallElapsed) <= 8000;
+  if (isRepeatWrap) {
+    const finishDelta = Math.min(wallElapsed, remaining);
+    const nextLoopAccum = Math.min(curPos, Math.max(0, wallElapsed - finishDelta));
+    return { deltaMs: finishDelta, isRepeatLoop: true, nextLoopAccum };
+  }
+
+  const progressDelta = curPos - prevPos;
+  if (progressDelta > 0) {
+    return { deltaMs: Math.min(wallElapsed, progressDelta + 1500), isRepeatLoop: false, nextLoopAccum: 0 };
+  }
+  return { deltaMs: Math.min(wallElapsed, 5000), isRepeatLoop: false, nextLoopAccum: 0 };
+}
+
 export function clearHistoryStore(filePath = HISTORY_FILE) {
   return saveHistoryStore({ version: 1, retentionDays: DEFAULT_RETENTION_DAYS, events: [] }, filePath);
 }
@@ -348,6 +393,7 @@ export function aggregateListeningHistory(
       date: d.date,
       totalPlays: d.totalPlays,
       ...(d.totalSkips > 0 ? { totalSkips: d.totalSkips } : {}),
+      uniqueTracks: d.tracks.size,
       totalListenMinutes: Number((d.totalListenMs / 60000).toFixed(1)),
       topGenres: Array.from(d.genreCounts.entries())
         .sort((a, b) => b[1] - a[1])

@@ -3964,8 +3964,9 @@
     if (!session || session.committed) return;
     session.committed = true;
 
-    const acc = Math.max(0, Math.round(session.accumulatedMs || 0));
+    const rawAcc = Math.max(0, Math.round(session.accumulatedMs || 0));
     const dur = Math.max(0, Math.round(session.durationMs || 0));
+    const acc = dur > 0 ? Math.min(rawAcc, dur + 5000) : rawAcc;
     const qualified = acc >= 30000 || (dur > 0 && acc >= dur * 0.5);
     const skippedEarly = !qualified && acc >= 3000 && acc < Math.min(18000, dur > 0 ? dur * 0.25 : 18000);
     if (!qualified && !skippedEarly) return;
@@ -3989,7 +3990,7 @@
     persistHistoryEvent(ev).catch(() => {});
   }
 
-  function startNewHistorySession(snap, isPlaying, progressMs = 0) {
+  function startNewHistorySession(snap, isPlaying, progressMs = 0, initialAccumulatedMs = 0) {
     if (!snap) {
       currentHistorySession = null;
       return;
@@ -3997,12 +3998,62 @@
     currentHistorySession = {
       ...snap,
       startedAt: Date.now(),
-      accumulatedMs: 0,
+      accumulatedMs: Math.max(0, Math.round(initialAccumulatedMs || 0)),
       lastTickAt: Date.now(),
       lastProgressMs: Number(progressMs) || 0,
       isPlaying: Boolean(isPlaying),
       committed: false,
     };
+  }
+
+  function computeHistoryTickDelta({
+    isPlaying,
+    wallElapsed,
+    durationMs,
+    lastProgressMs,
+    progressMs,
+    isTrackChange,
+  }) {
+    if (!isPlaying || !Number.isFinite(wallElapsed) || wallElapsed <= 0) {
+      return { deltaMs: 0, isRepeatLoop: false, nextLoopAccum: 0 };
+    }
+    const dur = Math.max(0, Number(durationMs) || 0);
+    const prevPos = Math.max(0, Number(lastProgressMs) || 0);
+    const curPos = Math.max(0, Number(progressMs) || 0);
+
+    // Sleep/hibernate guard: ignore multi-hour gaps if the machine slept mid-track
+    const maxNormalGap = Math.max(dur + 30000, 15 * 60 * 1000);
+    if (wallElapsed > maxNormalGap) {
+      return { deltaMs: 0, isRepeatLoop: false, nextLoopAccum: 0 };
+    }
+
+    if (isTrackChange) {
+      const remaining = dur > 0 ? Math.max(0, dur - prevPos) + 2000 : 600000;
+      return { deltaMs: Math.min(wallElapsed, remaining), isRepeatLoop: false, nextLoopAccum: 0 };
+    }
+
+    // Detect Repeat-1 loop even when Chromium throttled background setInterval across the wrap boundary:
+    // (remaining in previous play + current position in new play) matches wallElapsed within clock tolerance.
+    const remaining = Math.max(0, dur - prevPos);
+    const wrappedElapsed = remaining + curPos;
+    const isRepeatWrap =
+      dur > 20000 &&
+      curPos < prevPos &&
+      wallElapsed >= Math.max(1000, remaining - 3000) &&
+      Math.abs(wrappedElapsed - wallElapsed) <= 8000;
+    if (isRepeatWrap) {
+      const finishDelta = Math.min(wallElapsed, remaining);
+      const nextLoopAccum = Math.min(curPos, Math.max(0, wallElapsed - finishDelta));
+      return { deltaMs: finishDelta, isRepeatLoop: true, nextLoopAccum };
+    }
+
+    // Normal same-track progress: bound by both wall clock AND Spotify's own audio progress clock
+    // (immune to 60s Chromium background timer throttling AND immune to forward scrubbing inflation!)
+    const progressDelta = curPos - prevPos;
+    if (progressDelta > 0) {
+      return { deltaMs: Math.min(wallElapsed, progressDelta + 1500), isRepeatLoop: false, nextLoopAccum: 0 };
+    }
+    return { deltaMs: Math.min(wallElapsed, 5000), isRepeatLoop: false, nextLoopAccum: 0 };
   }
 
   function tickHistorySession() {
@@ -4013,28 +4064,29 @@
     const now = Date.now();
 
     if (currentHistorySession) {
-      if (currentHistorySession.isPlaying) {
-        const delta = Math.min(7000, Math.max(0, now - currentHistorySession.lastTickAt));
-        currentHistorySession.accumulatedMs += delta;
-      }
+      const isTrackChange = !snap || snap.uri !== currentHistorySession.uri;
+      const wallElapsed = Math.max(0, now - currentHistorySession.lastTickAt);
+      const tick = computeHistoryTickDelta({
+        isPlaying: currentHistorySession.isPlaying,
+        wallElapsed,
+        durationMs: currentHistorySession.durationMs,
+        lastProgressMs: currentHistorySession.lastProgressMs,
+        progressMs,
+        isTrackChange,
+      });
+
+      currentHistorySession.accumulatedMs += tick.deltaMs;
       currentHistorySession.lastTickAt = now;
 
-      if (!snap || snap.uri !== currentHistorySession.uri) {
+      if (isTrackChange) {
         commitHistorySession(currentHistorySession);
         startNewHistorySession(snap, isPlaying, progressMs);
         return;
       }
 
-      // Detect Repeat-1 loop of the same track (progress jumps back from >72% to <12%)
-      const dur = currentHistorySession.durationMs || 0;
-      if (
-        dur > 20000 &&
-        currentHistorySession.lastProgressMs > dur * 0.72 &&
-        progressMs < Math.min(12000, dur * 0.12) &&
-        currentHistorySession.accumulatedMs >= 20000
-      ) {
+      if (tick.isRepeatLoop && currentHistorySession.accumulatedMs >= 20000) {
         commitHistorySession(currentHistorySession);
-        startNewHistorySession(snap, isPlaying, progressMs);
+        startNewHistorySession(snap, isPlaying, progressMs, tick.nextLoopAccum);
         return;
       }
 
@@ -4246,6 +4298,7 @@
       tickHistorySession();
       Spotify.Player?.addEventListener?.('songchange', () => tickHistorySession());
       Spotify.Player?.addEventListener?.('onplaypause', () => tickHistorySession());
+      document.addEventListener('visibilitychange', () => tickHistorySession());
       setInterval(() => tickHistorySession(), 5000);
       window.addEventListener('beforeunload', () => {
         try {
